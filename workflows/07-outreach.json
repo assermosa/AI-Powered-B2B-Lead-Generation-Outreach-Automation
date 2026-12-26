@@ -1,0 +1,217 @@
+{
+  "name": "WF5 · Outreach (approval link)",
+  "nodes": [
+    {
+      "id": "1c72368c-3920-4454-984b-ff9159909bab",
+      "name": "Every Day 9:30",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "expression": "30 9 * * *",
+              "field": "cronExpression"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ead9d6e0-16db-4461-8aa0-710a9b1b6ad0",
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ===== WF5 settings: change these here =====\n// TEST_TO: while set, every email goes ONLY to this address with [TEST], and companies are not\n// marked as contacted. '' = live (only emails ticked on the approval page are sent).\nreturn [{ json: {\n  test_to: 'you@example.com',\n  portfolio_url: 'https://example.com/portfolio',\n  sender_name: 'Sender Name',\n  sender_title: 'Business Development Manager',\n  website: 'www.example.com',\n  cc_emails: ['cc2@example.com', 'cc1@example.com'],   // CC on every email (intros + follow-ups)\n  reviewer_chats: ['REVIEWER_1_CHAT_ID', 'REVIEWER_2_CHAT_ID'],   // Telegram: Admin + second reviewer\n  approval_url: 'https://YOUR-N8N-HOST/webhook/acme-approve',\n  approval_hours: 8,\n}}];\n"
+      }
+    },
+    {
+      "id": "a9b5e493-6d15-44fb-8cdf-cf413556715b",
+      "name": "Get Today Emails",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        400,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Today's emails for the approval page: due follow-ups, referral intros and new intros.\n-- Warm-up counts emails actually SENT per day (intros + referrals + follow-ups):\n-- week 1 (26 Dec 2026 to 1 Jan 2027) = 10/day, then 20/day. The page offers up to twice what is left today,\n-- and WF5b sends at most what is left (extra approved emails wait for the next day).\n-- $1 = test mode (true while TEST_TO is set in Settings)\nWITH cap AS (\n  SELECT CASE WHEN (NOW() AT TIME ZONE 'Asia/Dubai')::date < DATE '2027-01-02' THEN 10 ELSE 20 END AS n\n), sent_today AS (\n  SELECT COUNT(*) AS n FROM email_log\n  WHERE status = 'sent' AND is_test = FALSE AND kind IN ('intro', 'referral', 'followup_1', 'followup_2')\n    AND (sent_at AT TIME ZONE 'Asia/Dubai')::date = (NOW() AT TIME ZONE 'Asia/Dubai')::date\n), room AS (\n  SELECT GREATEST((SELECT n FROM cap) - (SELECT n FROM sent_today), 0) AS n\n), intros AS (\n  SELECT 'intro'::text AS kind, co.id AS company_id,\n         COALESCE(co.clean_name, co.name) AS company, co.type, co.country, co.priority, co.domain,\n         person.id AS person_contact_id, person.email AS person_email, person.name AS person_name,\n         inbox.id  AS inbox_contact_id,  inbox.email  AS inbox_email,\n         NULL::text AS to_emails, NULL::text AS conversation_id, NULL::text AS referred_by\n  FROM companies co\n  LEFT JOIN LATERAL (SELECT * FROM contacts p WHERE p.company_id = co.id\n                     AND p.role_slot IN ('primary', 'decision_maker') AND p.status = 'email_found'\n                     ORDER BY (p.role_slot = 'primary') DESC LIMIT 1) person ON TRUE\n  LEFT JOIN contacts inbox ON inbox.company_id = co.id AND inbox.role_slot = 'company_inbox'\n                          AND inbox.status = 'email_found'\n  WHERE co.excluded = FALSE\n    AND co.stage IN ('people_found', 'inbox_only')\n    AND co.emailed_at IS NULL\n    AND COALESCE(co.review_status, '') <> 'rejected'\n    AND (co.last_reviewed_at IS NULL OR co.last_reviewed_at < NOW() - INTERVAL '20 hours')\n    AND (person.email IS NOT NULL OR inbox.email IS NOT NULL)\n    AND NOT EXISTS (SELECT 1 FROM contacts w WHERE w.company_id = co.id\n                    AND w.role_slot IN ('primary', 'decision_maker') AND w.status IN ('apollo_found', 'linkedin_found'))\n    AND NOT EXISTS (SELECT 1 FROM suppression_list s\n                    WHERE s.value IN (lower(person.email), lower(inbox.email), lower(co.domain)))\n    AND NOT EXISTS (SELECT 1 FROM email_log l WHERE l.company_id = co.id AND l.kind = 'intro'\n                    AND l.is_test = $1::boolean)\n  ORDER BY CASE WHEN co.country IN ('UAE', 'KSA', 'Kuwait') THEN 0 ELSE 1 END,\n           CASE co.size_band WHEN 'large' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, co.priority, co.id\n  LIMIT (SELECT n * 2 FROM room)\n), referrals AS (\n  SELECT 'referral'::text AS kind, co.id AS company_id,\n         COALESCE(co.clean_name, co.name) AS company, co.type, co.country, co.priority, co.domain,\n         r.id AS person_contact_id, r.email AS person_email, r.name AS person_name,\n         NULL::int AS inbox_contact_id, NULL::text AS inbox_email,\n         NULL::text AS to_emails, NULL::text AS conversation_id, r.referred_by\n  FROM contacts r\n  JOIN companies co ON co.id = r.company_id\n  WHERE r.role_slot = 'referral' AND r.status = 'email_found'\n    AND COALESCE(co.review_status, '') <> 'rejected_referral'\n    AND NOT EXISTS (SELECT 1 FROM suppression_list s WHERE s.value IN (lower(r.email), lower(co.domain)))\n    AND NOT EXISTS (SELECT 1 FROM email_log l WHERE l.company_id = co.id AND l.kind = 'referral'\n                    AND l.is_test = $1::boolean)\n), followups AS (\n  SELECT CASE WHEN f.f1 = 0 THEN 'followup_1' ELSE 'followup_2' END AS kind,\n         co.id AS company_id, COALESCE(co.clean_name, co.name) AS company, co.type, co.country, co.priority, co.domain,\n         NULL::int AS person_contact_id, NULL::text AS person_email, NULL::text AS person_name,\n         NULL::int AS inbox_contact_id,  NULL::text AS inbox_email,\n         -- drop addresses that bounced or unsubscribed since the intro\n         (SELECT string_agg(trim(e), ', ') FROM unnest(string_to_array(i.to_emails, ',')) e\n           WHERE lower(trim(e)) NOT IN (SELECT value FROM suppression_list)) AS to_emails,\n         i.conversation_id, NULL::text AS referred_by\n  FROM companies co\n  JOIN LATERAL (SELECT * FROM email_log l WHERE l.company_id = co.id AND l.kind = 'intro'\n                AND l.status = 'sent' AND l.is_test = $1::boolean\n                ORDER BY l.sent_at DESC LIMIT 1) i ON TRUE\n  CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE l.kind = 'followup_1') AS f1,\n                             COUNT(*) FILTER (WHERE l.kind = 'followup_2') AS f2\n                      FROM email_log l WHERE l.company_id = co.id AND l.is_test = $1::boolean) f\n  WHERE co.replied_at IS NULL\n    AND NOT EXISTS (SELECT 1 FROM email_log r WHERE r.company_id = co.id AND r.kind = 'reply'\n                    AND r.status = 'reply_stop' AND r.is_test = $1::boolean)\n    AND co.excluded = FALSE\n    AND i.conversation_id IS NOT NULL\n    AND EXISTS (SELECT 1 FROM unnest(string_to_array(i.to_emails, ',')) e\n                WHERE lower(trim(e)) NOT IN (SELECT value FROM suppression_list))\n    AND NOT EXISTS (SELECT 1 FROM suppression_list s WHERE s.value = lower(co.domain))\n    AND ( (f.f1 = 0 AND i.sent_at <= NOW() - INTERVAL '4 days')\n       OR (f.f1 > 0 AND f.f2 = 0 AND i.sent_at <= NOW() - INTERVAL '10 days') )\n)\nSELECT * FROM followups\nUNION ALL\nSELECT * FROM referrals\nUNION ALL\nSELECT * FROM intros;\n",
+        "options": {
+          "queryReplacement": "={{ [ $json.test_to !== '' ] }}"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "8a6cbcca-143c-4f86-817a-9ba482b17327",
+      "name": "Build Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Builds today's emails in the house format (Sender's signature + ACME logo).\n// Intros follow the brief (3 framings by type); follow-ups are short replies in the same thread.\nconst S = $('Settings').first().json;\nconst TEST = !!S.test_to;\nconst SUBJECT = 'Introduction of Acme Studio \\u2013 Landscape Design Services | Registration for Tender Process';\nconst P = t => `<p style=\"margin:0 0 14px 0\">${t}</p>`;\n// the logo is attached to each email as an inline image with content id \"acmelogo\"\nconst SIGNATURE =\n  '<p style=\"margin:0 0 30px 0\">Best Regards,</p>' +\n  `<p style=\"margin:0\">${S.sender_name}</p>` +\n  `<p style=\"margin:0 0 10px 0\">${S.sender_title}</p>` +\n  '<p style=\"margin:0 0 4px 0\"><img src=\"cid:acmelogo\" alt=\"ACME\" width=\"100\" height=\"27\" style=\"display:block;border:0;width:100px;height:27px\"></p>' +\n  `<p style=\"margin:0\"><a href=\"https://${S.website}\" style=\"color:#000000;text-decoration:underline\">${S.website}</a></p>`;\nconst wrap = inner => `<div style=\"font-family:Aptos,Calibri,Arial,Helvetica,sans-serif;font-size:11pt;color:#000000;line-height:1.4\">${inner}${SIGNATURE}</div>`;\n\nfunction kindOf(type) {\n  if (type === 'developer') return 'developer';\n  if (type === 'main_contractor' || type === 'landscape_contractor') return 'contractor';\n  return 'consultant';\n}\n\nfunction intro(company, type) {\n  const k = kindOf(type);\n  const first = {\n    developer: 'I would like to take this opportunity to introduce Acme Studio and kindly request that we be registered as a landscape consultant for your upcoming developments.',\n    contractor: 'I would like to take this opportunity to introduce Acme Studio as a landscape design partner for your design and build tenders.',\n    consultant: 'I would like to take this opportunity to introduce Acme Studio as a landscape consultant providing landscape design services in support of your team.',\n  }[k];\n  const ask = {\n    developer: 'We would appreciate being registered on your consultant list for landscape architecture in order to be considered for upcoming projects. Please let us know the required process or documentation to complete the registration.',\n    contractor: 'We would appreciate being registered with your tendering or procurement team as a landscape design partner in order to support your upcoming design and build tenders. Please let us know the required process or documentation to complete the registration.',\n    consultant: 'We would also appreciate being registered with your tender, procurement, or bids team in order to be considered for upcoming landscape architecture projects. Please let us know the required process or documentation to complete the registration.',\n  }[k];\n  return wrap([\n    P(`Dear ${company} Team,`),\n    P(first),\n    P('Acme Studio is a Dubai-based landscape architecture studio with experience across residential communities, mixed-use developments, hospitality projects, and public spaces in the UAE and KSA.'),\n    P('Our work covers all design stages, from concept through detailed design and construction support, with strong coordination alongside lead consultants and project teams.'),\n    P(`You may view a selection of our work through our portfolio here: <a href=\"${S.portfolio_url}\" style=\"color:#7030A0\">Portfolio</a>`),\n    P('We have recently been involved in several large-scale developments including residential masterplans, waterfront projects, podium landscapes, and public realm works across the region.'),\n    P(ask),\n    P('We look forward to the opportunity to collaborate.'),\n  ].join(''));\n}\n\nfunction referral(name, referredBy, company, type) {\n  // a company replied and pointed us to this person: a new intro that mentions the referral\n  const k = kindOf(type);\n  const first = name ? String(name).trim().split(/\\s+/)[0] : '';\n  const role = { developer: 'landscape consultant for your upcoming developments', contractor: 'landscape design partner for your design and build tenders', consultant: 'landscape consultant in support of your team' }[k];\n  return wrap([\n    P(`Dear ${first || company + ' Team'},`),\n    P(`${referredBy ? referredBy + ' from ' + company : 'Your colleagues at ' + company} kindly suggested that I contact you regarding our request to be registered with ${company} as a ${role}.`),\n    P('Acme Studio is a Dubai-based landscape architecture studio with experience across residential communities, mixed-use developments, hospitality projects, and public spaces in the UAE and KSA. Our work covers all design stages, from concept through detailed design and construction support.'),\n    P(`You may view a selection of our work through our portfolio here: <a href=\"${S.portfolio_url}\" style=\"color:#7030A0\">Portfolio</a>`),\n    P('Please let us know the required process or documentation to complete the registration. We would also be glad to arrange a short introductory call at a time that suits you.'),\n    P('We look forward to the opportunity to collaborate.'),\n  ].join(''));\n}\n\nfunction followup(n, company, type) {\n  const k = kindOf(type);\n  const role = { developer: 'landscape consultant', contractor: 'landscape design partner for your design and build tenders', consultant: 'landscape consultant' }[k];\n  if (n === 1) return wrap([\n    P(`Dear ${company} Team,`),\n    P(`I hope you are well. I am following up on my email below introducing Acme Studio and our request to be registered with your team as a ${role}.`),\n    P('We would be glad to share our company profile and any documents needed for registration, or to arrange a short introductory call at a time that suits you.'),\n  ].join(''));\n  return wrap([\n    P(`Dear ${company} Team,`),\n    P(`I am following up one last time on our introduction below. If landscape design support is relevant to any of your upcoming projects or tenders, we would be happy to be registered as a ${role} or to have a brief introductory call.`),\n    P('If there is a better person on your team to contact about this, I would appreciate it if you could point us in the right direction.'),\n    P('Thank you for your time.'),\n  ].join(''));\n}\n\nreturn $input.all().map(item => {\n  const c = item.json;\n  const isIntro = c.kind === 'intro';\n  const isReferral = c.kind === 'referral';\n  const real = isIntro\n    ? [...new Set([c.person_email, c.inbox_email].filter(Boolean).map(e => e.toLowerCase()))].join(', ')\n    : isReferral ? String(c.person_email || '').toLowerCase() : c.to_emails;\n  return { json: {\n    kind: c.kind,\n    company_id: c.company_id, company: c.company, type: c.type,\n    person_contact_id: c.person_contact_id, inbox_contact_id: c.inbox_contact_id,\n    conversation_id: c.conversation_id,\n    real_to: real,\n    to: TEST ? S.test_to : real,\n    cc: TEST ? S.test_to : (S.cc_emails || []).join(', '),   // in test mode CC goes to the test address too\n    subject: (isIntro || isReferral) ? (TEST ? '[TEST] ' : '') + SUBJECT : '',\n    body: isIntro ? intro(c.company, c.type)\n        : isReferral ? referral(c.person_name, c.referred_by, c.company, c.type)\n        : followup(c.kind === 'followup_1' ? 1 : 2, c.company, c.type),\n    domain: c.domain, person_name: c.person_name, referred_by: c.referred_by,\n    is_test: TEST,\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "c95e6d5e-10c0-43e0-bc5e-6b212e8186db",
+      "name": "Pack Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Packs today's emails into one approval batch and the Telegram text with the page link.\nconst emails = $input.all().map(i => i.json);\nconst tag = { intro: 'Intro', referral: 'Referral', followup_1: 'Follow-up 1', followup_2: 'Follow-up 2' };\nconst items = emails.map((e, n) => ({ ...e, label: `${n + 1}. [${tag[e.kind]}] ${e.company}${e.domain ? ' (' + e.domain + ')' : ''} \\u2192 ${e.real_to}` + (e.kind === 'referral' ? ` (referred by ${e.referred_by || 'the company'})` : '') }));\nconst counts = emails.reduce((a, e) => (a[e.kind] = (a[e.kind] || 0) + 1, a), {});\nreturn [{ json: {\n  items_json: JSON.stringify(items),\n  count: items.length,\n  summary: `${counts.intro || 0} intros, ${counts.referral || 0} referrals, ${(counts.followup_1 || 0) + (counts.followup_2 || 0)} follow-ups`,\n  preview: items.slice(0, 10).map(i => i.label).join('\\n') + (items.length > 10 ? `\\n\\u2026and ${items.length - 10} more` : ''),\n}}];\n"
+      }
+    },
+    {
+      "id": "e7e1139d-a8e4-464e-8995-468a96e86157",
+      "name": "Save Batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1000,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Saves today's approval batch with a random token for the approval link.\nINSERT INTO outreach_batch (token, items, expires_at)\nVALUES (replace(gen_random_uuid()::text, '-', ''), $1::jsonb, NOW() + make_interval(hours => $2::int))\nRETURNING id, token;",
+        "options": {
+          "queryReplacement": "={{ [$json.items_json, $('Settings').first().json.approval_hours] }}"
+        }
+      }
+    },
+    {
+      "id": "d4812e8a-d8ff-4775-b047-2c167d944eb5",
+      "name": "Build Telegram Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// One Telegram message per reviewer, same approval link. The first one to submit decides.\nconst S = $('Settings').first().json;\nconst b = $input.first().json;\nconst p = $('Pack Batch').first().json;\nconst link = `${S.approval_url}?b=${b.id}&t=${b.token}`;\nconst esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst text = `📬 <b>Acme outreach</b>: ${p.count} emails ready for review (${esc(p.summary)}).\\n\\n${esc(p.preview)}\\n\\n` +\n  `<a href=\"${link}\">Open the approval page</a>\\nThe first reviewer to submit decides. The link expires in ${S.approval_hours} hours. Nothing is sent without approval.`;\nreturn S.reviewer_chats.map(chat_id => ({ json: { chat_id, text } }));\n"
+      }
+    },
+    {
+      "id": "d0b49ef8-b689-41b0-95e7-99c7c8b98ec5",
+      "name": "Send To Reviewers",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Get Today Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Today Emails": {
+      "main": [
+        [
+          {
+            "node": "Build Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Emails": {
+      "main": [
+        [
+          {
+            "node": "Pack Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pack Batch": {
+      "main": [
+        [
+          {
+            "node": "Save Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Batch": {
+      "main": [
+        [
+          {
+            "node": "Build Telegram Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Telegram Messages": {
+      "main": [
+        [
+          {
+            "node": "Send To Reviewers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Day 9:30": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

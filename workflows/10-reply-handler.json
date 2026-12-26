@@ -1,0 +1,538 @@
+{
+  "name": "WF7 · Reply Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "output": "raw",
+        "filters": {
+          "readStatus": "both"
+        },
+        "options": {}
+      },
+      "id": "71b59999-7c54-45a9-8c63-88b36f05bc70",
+      "name": "New Email In Outlook",
+      "type": "n8n-nodes-base.microsoftOutlookTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Keeps incoming emails that are not from us, and turns their body into plain text.\nconst ME = 'sender@example.com';\nconst strip = h => String(h || '')\n  .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ').replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n  .replace(/<br\\s*\\/?>/gi, '\\n').replace(/<\\/p>/gi, '\\n').replace(/<[^>]+>/g, ' ')\n  .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, \"'\").replace(/&quot;/g, '\"')\n  .replace(/[ \\t]+/g, ' ').replace(/\\n\\s*\\n+/g, '\\n\\n').trim();\nconst addr = f => (f && f.emailAddress ? f.emailAddress.address : (typeof f === 'string' ? f : '')) || '';\nconst name = f => (f && f.emailAddress ? f.emailAddress.name : '') || '';\n\nconst out = [];\nfor (const it of $input.all()) {\n  const m = it.json;\n  const from = addr(m.from).toLowerCase();\n  // skip our own emails and anything from colleagues on example.com (they are CC'd on every email)\n  if (!m.conversationId || from === ME || from.endsWith('@example.com')) continue;\n  const body = typeof m.body === 'string' ? m.body : (m.body && m.body.content) || m.bodyPreview || '';\n  out.push({ json: {\n    message_id: m.id, conversation_id: m.conversationId, subject: m.subject || '',\n    from_email: from, from_name: name(m.from), received_at: m.receivedDateTime,\n    text: strip(body).slice(0, 6000),\n  }});\n}\nreturn out;\n"
+      },
+      "id": "81104aee-99f1-422d-8cba-d0a0fe2e594a",
+      "name": "Prep Incoming Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Is this email a reply to our outreach? 1) same Outlook thread (intro or referral email), or 2) sent\n-- from the domain of a company we emailed (e.g. a colleague replying in a new email). Already handled\n-- messages are skipped.\nSELECT company_id, company, type, domain, to_emails, is_test, $1::text AS conversation_id, matched_by\nFROM (\n  SELECT l.company_id, COALESCE(co.clean_name, co.name) AS company, co.type, co.domain,\n         l.to_emails, l.is_test, 'thread' AS matched_by, 1 AS pri, l.sent_at\n  FROM email_log l\n  JOIN companies co ON co.id = l.company_id\n  WHERE l.conversation_id = $1::text AND l.kind IN ('intro', 'referral') AND l.status = 'sent'\n  UNION ALL\n  SELECT co.id, COALESCE(co.clean_name, co.name), co.type, co.domain,\n         l.to_emails, l.is_test, 'domain', 2, l.sent_at\n  FROM companies co\n  JOIN email_log l ON l.company_id = co.id AND l.kind IN ('intro', 'referral') AND l.status = 'sent' AND l.is_test = FALSE\n  WHERE co.domain IS NOT NULL\n    AND split_part(lower($3::text), '@', 2) NOT IN ('gmail.com', 'outlook.com', 'hotmail.com', 'yahoo.com', 'icloud.com', 'example.com')\n    AND (split_part(lower($3::text), '@', 2) = lower(co.domain)\n         OR split_part(lower($3::text), '@', 2) LIKE '%.' || lower(co.domain))\n) m\nWHERE NOT EXISTS (SELECT 1 FROM email_log r WHERE r.kind = 'reply' AND r.outlook_id = $2::text)\nORDER BY pri, sent_at DESC\nLIMIT 1;\n",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.conversation_id, $json.message_id, $json.from_email] }}"
+        }
+      },
+      "id": "5bf1a262-e84e-4b62-83b9-f9f660b89abe",
+      "name": "Match Thread",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds one Gemini prompt per reply, with 3 free meeting slots from the Outlook (Teams) calendar.\nconst TZ_OFFSET = '+04:00';            // Dubai\nconst SLOT_HOURS = [11, 14];           // 11:00 and 14:00 Dubai time, 30 minutes\nconst PORTFOLIO = 'https://example.com/portfolio';\n\n// busy times from the calendar node (it may have failed or be empty)\nconst busy = [];\nfor (const it of $('Get Calendar Events').all()) {\n  const e = it.json || {};\n  // Outlook gives times in UTC without a zone suffix\n  const t = x => { const v = x && (x.dateTime || x.date); if (!v) return null; return new Date(/[zZ]|[+-]\\d\\d:\\d\\d$/.test(v) ? v : v + 'Z').getTime(); };\n  const s = t(e.start), en = t(e.end);\n  if (s && en && !e.isCancelled && e.showAs !== 'free') busy.push([s, en]);\n}\n\n// next free weekday slots (Mon-Fri in Dubai), starting 2 days from now\nconst slots = [];\nconst now = Date.now();\nfor (let d = 2; d < 20 && slots.length < 3; d++) {\n  const day = new Date(now + d * 86400000);\n  const dubai = new Date(day.getTime() + 4 * 3600000);\n  const wd = dubai.getUTCDay();             // 0 Sun ... 6 Sat\n  if (wd === 0 || wd === 6) continue;\n  const ymd = dubai.toISOString().slice(0, 10);\n  for (const h of SLOT_HOURS) {\n    if (slots.length >= 3) break;\n    const iso = `${ymd}T${String(h).padStart(2, '0')}:00:00${TZ_OFFSET}`;\n    const st = new Date(iso).getTime(), en = st + 30 * 60000;\n    if (busy.some(([a, b]) => a < en && b > st)) continue;\n    slots.push(iso);\n    break;                                   // one slot per day\n  }\n}\nconst fmt = iso => {\n  const d = new Date(new Date(iso).getTime() + 4 * 3600000);\n  const days = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];\n  const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];\n  const h = d.getUTCHours();\n  return `${days[d.getUTCDay()]} ${d.getUTCDate()} ${months[d.getUTCMonth()]}, ${h > 12 ? h - 12 : h}:00 ${h >= 12 ? 'PM' : 'AM'} (Dubai time)`;\n};\n\nconst replies = $('Prep Incoming Email').all().map(i => i.json);\nconst byConv = {};\nfor (const r of replies) byConv[r.conversation_id] = r;\n\nreturn $('Match Thread').all().map((it, idx) => {\n  const m = it.json;                         // matched thread\n  const r = byConv[m.conversation_id] || {};\n  const prompt = [\n    `Company: ${m.company} (type: ${m.type})`,\n    `We emailed: ${m.to_emails}`,\n    `Reply from: ${r.from_name} <${r.from_email}>`,\n    `Subject: ${r.subject}`,\n    `Free meeting slots to offer (use them exactly as written):`,\n    ...slots.map((s, i) => `${i + 1}. ${fmt(s)} = ${s}`),\n    `Portfolio link: ${PORTFOLIO}`,\n    '',\n    'Reply text (newest part first; older quoted text may follow):',\n    r.text,\n  ].join('\\n');\n  return { json: Object.assign({}, m, r, { slots, prompt }), pairedItem: { item: 0 } };\n});\n"
+      },
+      "id": "c209090b-4da4-4368-a04f-479f8ea40924",
+      "name": "Build Reply Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "models/gemini-3-flash-preview"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "={{ $json.prompt }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "builtInTools": {},
+        "options": {
+          "systemMessage": "You handle replies to Acme Studio's outreach emails. Acme Studio is a Dubai-based landscape architecture studio. We emailed construction and design firms asking to be registered as a landscape consultant or design partner. The sender is Sender Name.\n\nRead the reply and return ONLY a JSON object with these keys:\n- category: one of\n  meeting_request (they want a call or meeting, or ask when we are free),\n  meeting_confirmed (they accepted one of the offered slots or set a specific date and time),\n  registration (they send a vendor/consultant registration form, portal link, or list of documents),\n  info_request (they ask for a company profile, portfolio, CVs, fees or more details),\n  referral (they point us to another person or email address),\n  not_interested (they decline),\n  unsubscribe (they ask not to be contacted again),\n  out_of_office (automatic out-of-office message),\n  auto_reply (automatic acknowledgement or ticket number, no human answer),\n  bounce (delivery failure / undeliverable notice),\n  other\n- summary: one or two short sentences in English for the reviewer: what they said and what they want (always English, even if the reply is in Arabic).\n- action: one short sentence in English: what the reviewer should do next (e.g. fill the registration form, send the company profile).\n- reply_html: a short, polite reply in English as simple HTML paragraphs, signed exactly \"<p>Best Regards,<br>Sender Name<br>www.example.com</p>\". Empty string for out_of_office, auto_reply, bounce and unsubscribe.\n  For meeting_request: offer the free slots given in the input (their readable form) and ask which suits them; say a Microsoft Teams invite will follow.\n  For meeting_confirmed: confirm the date and time and include the Microsoft Teams meeting link placeholder sentence: say the Teams link is below.\n  For registration: thank them and say we will complete the registration and send the required documents shortly. Do not invent documents.\n  For info_request: share the portfolio link given in the input and say our company profile will follow.\n  For referral: thank them; say we will reach out to the person they mentioned.\n  For not_interested: a one-line thank you, keep the door open politely.\n  Never promise prices, dates or documents that are not in the input.\n- meeting_start: ISO 8601 date-time with offset (e.g. 2027-01-05T11:00:00+04:00) only for meeting_confirmed, otherwise \"\".\n- referral_email: the email address they referred us to, otherwise \"\".\n- referral_name: the full name of the person they referred us to, if given, otherwise \"\".\n- bounced_email: for bounce, the address that failed, otherwise \"\".\n",
+          "maxOutputTokens": 8192,
+          "temperature": 0.2,
+          "thinkingBudget": 512
+        }
+      },
+      "id": "8e5d8f30-820b-4cf7-b767-2bebc97ebb64",
+      "name": "Gemini Classify Reply",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1104,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads Gemini's answer for each reply and decides what to do.\nconst CATS = ['meeting_request','meeting_confirmed','registration','info_request','referral','not_interested','unsubscribe','out_of_office','auto_reply','bounce','other'];\nconst NO_REPLY = ['out_of_office','auto_reply','bounce','unsubscribe'];\nconst emoji = { meeting_request: '📅', meeting_confirmed: '✅', registration: '📝', info_request: 'ℹ️', referral: '↪️', not_interested: '🚫', unsubscribe: '⛔', out_of_office: '🏖️', auto_reply: '🤖', bounce: '⚠️', other: '💬' };\n\nreturn $input.all().map((it, i) => {\n  const src = $('Build Reply Prompt').itemMatching(i).json;\n  const g = it.json;\n  const raw = (g.content && g.content.parts ? g.content.parts.map(p => p.text || '').join('') : '') || g.text || '';\n  let v = {};\n  try { v = JSON.parse(raw.replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '').trim()); } catch (e) { v = {}; }\n  const category = CATS.includes(v.category) ? v.category : 'other';\n  const reply_html = NO_REPLY.includes(category) ? '' : String(v.reply_html || '');\n  const meeting_start = category === 'meeting_confirmed' && /^\\d{4}-\\d{2}-\\d{2}T/.test(v.meeting_start || '') ? v.meeting_start : '';\n  const draftNote = reply_html ? '✍️ Draft reply saved in Outlook Drafts (review and send it yourself).' : '';\n  const text = [\n    `${emoji[category]} ${src.is_test ? '[TEST] ' : ''}Reply from ${src.company}`,\n    `From: ${src.from_name} <${src.from_email}>`,\n    `Category: ${category}`,\n    '',\n    (v.summary || v.summary_ar || '(no summary)'),\n    (v.action || v.action_ar) ? `👉 ${v.action || v.action_ar}` : '',\n    meeting_start ? `📅 Meeting: ${meeting_start} (calendar invite created)` : '',\n    v.referral_email ? `↪️ Referred to: ${v.referral_name ? v.referral_name + ' ' : ''}<${v.referral_email}>. Saved: it will be on the next approval page as [Referral].` : '',\n    draftNote,\n  ].filter(Boolean).join('\\n');\n  return { json: {\n    company_id: src.company_id, company: src.company, is_test: src.is_test,\n    conversation_id: src.conversation_id, message_id: src.message_id, subject: src.subject,\n    from_email: src.from_email, from_name: src.from_name,\n    category, summary: v.summary || v.summary_ar || '(no summary)', action: v.action || v.action_ar || '',\n    reply_html, needs_draft: !!reply_html, meeting_start,\n    referral_email: v.referral_email || '', referral_name: v.referral_name || '', bounced_email: (v.bounced_email || '').toLowerCase(),\n    text,\n  }};\n});\n"
+      },
+      "id": "97fd0c2d-8d40-4485-b3d1-13efe534a7bb",
+      "name": "Parse Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "meet",
+              "leftValue": "={{ $json.meeting_start }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c301e44f-f000-4597-ade7-b1568a5f987f",
+      "name": "Meeting Confirmed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1536,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Adds the Microsoft Teams link (if the event was created) to the draft reply and the Telegram text.\nreturn $input.all().map((it, i) => {\n  const p = Object.assign({}, $('Parse Reply').itemMatching(i).json);\n  const ev = it.json || {};\n  const link = (ev.onlineMeeting && ev.onlineMeeting.joinUrl) || ev.onlineMeetingUrl || '';\n  const ok = !!ev.id;\n  if (link && p.reply_html.includes('<p>Best Regards')) {\n    p.reply_html = p.reply_html.replace('<p>Best Regards', `<p>Microsoft Teams link: <a href=\"${link}\">${link}</a></p>\\n<p>Best Regards`);\n  }\n  p.meet_link = link;\n  p.text = p.text.replace('(calendar invite created)', ok\n    ? `(event added to your Outlook/Teams calendar${link ? ', Teams: ' + link : ''}; no invite sent to them, the link is in the draft)`\n    : '(⚠️ could not create the calendar event, please add it yourself)');\n  return { json: p, pairedItem: { item: i } };\n});\n"
+      },
+      "id": "154d48a9-47e6-4f3d-8e76-a57b6a22adb7",
+      "name": "Add Teams Link",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1984,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Records the reply. Test replies ($3) are logged only; real ones update the company and contacts.\nWITH co AS (\n  UPDATE companies\n  SET replied_at = COALESCE(replied_at, NOW()), reply_category = $2::text,\n      stage = CASE $2::text WHEN 'meeting_confirmed' THEN 'meeting_booked'\n                            WHEN 'not_interested'   THEN 'not_interested'\n                            WHEN 'unsubscribe'      THEN 'unsubscribed'\n                            ELSE 'replied' END\n  WHERE id = $1::int AND NOT $3::boolean\n    AND $2::text NOT IN ('out_of_office', 'auto_reply', 'bounce')\n  RETURNING id\n), sup AS (\n  INSERT INTO suppression_list (value, kind, reason)\n  SELECT lower($4::text), 'email', 'unsubscribe' WHERE $2::text = 'unsubscribe' AND NOT $3::boolean\n  UNION ALL\n  SELECT lower(domain), 'domain', 'unsubscribe' FROM companies WHERE id = $1::int AND $2::text = 'unsubscribe' AND NOT $3::boolean\n  UNION ALL\n  SELECT $5::text, 'email', 'bounce' WHERE $2::text = 'bounce' AND $5::text <> '' AND NOT $3::boolean\n  ON CONFLICT (value) DO NOTHING\n  RETURNING value\n), ct AS (\n  UPDATE contacts\n  SET status = CASE WHEN $2::text = 'bounce' THEN 'bounced' ELSE 'replied' END,\n      meeting_date = COALESCE(NULLIF($6::text, '')::timestamptz, meeting_date)\n  WHERE company_id = $1::int AND NOT $3::boolean\n    AND ( ($2::text = 'bounce' AND lower(email) = $5::text)\n       OR ($2::text NOT IN ('bounce', 'out_of_office', 'auto_reply') AND status = 'emailed') )\n  RETURNING id\n), ref AS (\n  -- the company pointed us to someone else: save that person; WF5 offers them as a [Referral] email\n  INSERT INTO contacts (company_id, role_slot, name, email, status, email_source, referred_by)\n  SELECT $1::int, 'referral', NULLIF($10::text, ''), lower($11::text), 'email_found', 'referral', NULLIF($12::text, '')\n  WHERE $11::text LIKE '%@%' AND NOT $3::boolean\n    AND lower($11::text) NOT IN (SELECT value FROM suppression_list)\n    AND lower($11::text) <> lower($4::text)\n  ON CONFLICT (company_id, role_slot) DO NOTHING\n  RETURNING id\n), log AS (\n  INSERT INTO email_log (company_id, kind, to_emails, subject, outlook_id, conversation_id, is_test, status)\n  VALUES ($1::int, 'reply', $4::text, $2::text, $7::text, $8::text, $3::boolean,\n          CASE WHEN $2::text IN ('out_of_office', 'auto_reply', 'bounce') THEN 'reply_info' ELSE 'reply_stop' END)\n  RETURNING id\n)\nSELECT (SELECT id FROM log) AS log_id, (SELECT COUNT(*) FROM co) AS company_updated,\n       (SELECT COUNT(*) FROM sup) AS suppressed, (SELECT COUNT(*) FROM ct) AS contacts_updated,\n       (SELECT COUNT(*) FROM ref) AS referral_saved,\n       $9::jsonb AS data;\n",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.company_id, $json.category, $json.is_test, $json.from_email, $json.bounced_email, $json.meeting_start, $json.message_id, $json.conversation_id, JSON.stringify($json), $json.referral_name || '', $json.referral_email || '', $json.from_name || ''] }}"
+        }
+      },
+      "id": "a157e20e-bf91-436d-bec3-2b1e857cacad",
+      "name": "Save Reply",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2208,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "draft",
+              "leftValue": "={{ $json.data.needs_draft }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1702d38c-ad57-4c83-bfe2-9f6fd01ef43d",
+      "name": "Needs Draft?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2416,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.data.message_id }}"
+        },
+        "message": "={{ $json.data.reply_html }}",
+        "options": {
+          "saveAsDraft": true
+        }
+      },
+      "id": "f4ca3ca4-9f5b-4627-a73d-47e39b219112",
+      "name": "Save Draft Reply",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        2704,
+        -272
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "REVIEWER_1_CHAT_ID",
+        "text": "={{ $json.data.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "6b659f03-f82a-4b8a-a7a6-dc95cf870aed",
+      "name": "Notify Reviewer",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2416,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "event",
+        "includeRecurringInstances": true,
+        "startDateTime": "={{ $now.toISO() }}",
+        "endDateTime": "={{ $now.plus({ days: 21 }).toISO() }}",
+        "returnAll": true,
+        "output": "raw"
+      },
+      "id": "15accc0e-ba8b-4553-8643-3eeb1a333317",
+      "name": "Get Calendar Events",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        656,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "calendarId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_CALENDAR_ID"
+        },
+        "subject": "=Acme Studio x {{ $json.company }}",
+        "startDateTime": "={{ DateTime.fromISO($json.meeting_start).setZone('Asia/Dubai').toFormat(\"yyyy-MM-dd'T'HH:mm:ss\") }}",
+        "endDateTime": "={{ DateTime.fromISO($json.meeting_start).plus({ minutes: 30 }).setZone('Asia/Dubai').toFormat(\"yyyy-MM-dd'T'HH:mm:ss\") }}",
+        "additionalFields": {
+          "body": "=Intro meeting with {{ $json.from_name }} ({{ $json.from_email }}) from {{ $json.company }}. Booked from the outreach reply. Forward this invite to them or send the draft reply with the Teams link.",
+          "isOnlineMeeting": true,
+          "showAs": "busy",
+          "timeZone": "Asia/Dubai"
+        }
+      },
+      "id": "c5584553-3d5f-4958-9bca-aa1546ac7dc0",
+      "name": "Create Meeting Event",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        1760,
+        -144
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "c10992fa-2526-4733-a1f3-27d4d93cc127",
+      "name": "Manual Check",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "limit": 20,
+        "output": "raw",
+        "filtersUI": {
+          "values": {
+            "filters": {
+              "readStatus": "both",
+              "receivedAfter": "={{ $now.minus({ hours: 3 }).toISO() }}"
+            }
+          }
+        },
+        "options": {}
+      },
+      "id": "1ef0a1e6-85bc-4736-b194-a4a7ed308ffc",
+      "name": "Get Recent Emails",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        448
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "REVIEWER_2_CHAT_ID",
+        "text": "={{ $json.data.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "4676efa6-4238-405c-947f-d3d2ec2742dc",
+      "name": "Notify Second Reviewer",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2416,
+        304
+      ]
+    }
+  ],
+  "connections": {
+    "New Email In Outlook": {
+      "main": [
+        [
+          {
+            "node": "Prep Incoming Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Incoming Email": {
+      "main": [
+        [
+          {
+            "node": "Match Thread",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Reply Prompt": {
+      "main": [
+        [
+          {
+            "node": "Gemini Classify Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Classify Reply": {
+      "main": [
+        [
+          {
+            "node": "Parse Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Reply": {
+      "main": [
+        [
+          {
+            "node": "Meeting Confirmed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meeting Confirmed?": {
+      "main": [
+        [
+          {
+            "node": "Create Meeting Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Reply": {
+      "main": [
+        [
+          {
+            "node": "Needs Draft?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Reviewer",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Second Reviewer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Draft?": {
+      "main": [
+        [
+          {
+            "node": "Save Draft Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Match Thread": {
+      "main": [
+        [
+          {
+            "node": "Get Calendar Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Calendar Events": {
+      "main": [
+        [
+          {
+            "node": "Build Reply Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Meeting Event": {
+      "main": [
+        [
+          {
+            "node": "Add Teams Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Teams Link": {
+      "main": [
+        [
+          {
+            "node": "Save Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Check": {
+      "main": [
+        [
+          {
+            "node": "Get Recent Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Recent Emails": {
+      "main": [
+        [
+          {
+            "node": "Prep Incoming Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

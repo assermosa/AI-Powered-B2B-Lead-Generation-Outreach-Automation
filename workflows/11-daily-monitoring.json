@@ -1,0 +1,255 @@
+{
+  "name": "WF9 · Daily Monitoring Log",
+  "nodes": [
+    {
+      "id": "e289e293-ac48-4c92-8c29-48624060db49",
+      "name": "Every Day 23:50",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "50 23 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d2240c6f-00d7-47c9-ad15-8855208745c1",
+      "name": "Collect Daily Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- One row per day for the AI engineer: what each workflow did today (Asia/Dubai day).\nWITH d AS (SELECT (NOW() AT TIME ZONE 'Asia/Dubai')::date AS day),\ngem_reasons AS (SELECT unnest(ARRAY['landscape_design_studio','government','outside_uae_ksa','not_target_type','not_a_company','no_website_info']) AS r),\ntoday_credits AS (\n  SELECT l.contact_id, l.credits FROM apollo_credit_log l, d\n  WHERE (l.used_at AT TIME ZONE 'Asia/Dubai')::date = d.day AND l.credits > 0   -- test runs log 0 credits\n),\ncycle AS (\n  SELECT CASE WHEN EXTRACT(DAY FROM d.day) >= 23 THEN date_trunc('month', d.day) + INTERVAL '22 days'\n              ELSE date_trunc('month', d.day) - INTERVAL '1 month' + INTERVAL '22 days' END AS start FROM d\n),\nbatch AS (\n  SELECT b.* FROM outreach_batch b, d\n  WHERE (b.created_at AT TIME ZONE 'Asia/Dubai')::date = d.day\n  ORDER BY b.id DESC LIMIT 1\n),\nlog_today AS (\n  SELECT l.* FROM email_log l, d\n  WHERE (l.sent_at AT TIME ZONE 'Asia/Dubai')::date = d.day AND l.is_test = FALSE\n)\nSELECT\n  to_char(d.day, 'YYYY-MM-DD')                                                              AS \"Date\",\n  -- WF1 Discovery\n  (SELECT COUNT(*) FROM companies c WHERE (c.created_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"WF1 new companies\",\n  (SELECT COUNT(*) FROM companies c WHERE c.excluded = FALSE AND (c.stage IS NULL OR c.stage = 'scraped')) AS \"Queue waiting (WF2)\",\n  -- WF2 Enrichment + Gemini\n  (SELECT COUNT(*) FROM companies c WHERE (c.qualified_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"WF2 checked by Gemini\",\n  (SELECT COUNT(*) FROM companies c WHERE (c.qualified_at AT TIME ZONE 'Asia/Dubai')::date = d.day\n     AND c.exclude_reason IN (SELECT r FROM gem_reasons))                                   AS \"WF2 rejected by Gemini\",\n  (SELECT COUNT(*) FROM companies c WHERE (c.qualified_at AT TIME ZONE 'Asia/Dubai')::date = d.day\n     AND c.generic_email IS NOT NULL)                                                       AS \"WF2 with inbox email\",\n  -- WF3 Apollo people (free)\n  (SELECT COUNT(*) FROM companies c WHERE (c.people_searched_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"WF3 large companies searched\",\n  (SELECT COUNT(*) FROM companies c WHERE (c.people_searched_at AT TIME ZONE 'Asia/Dubai')::date = d.day\n     AND c.stage = 'people_found')                                                          AS \"WF3 person found\",\n  (SELECT COUNT(*) FROM companies c WHERE (c.qualified_at AT TIME ZONE 'Asia/Dubai')::date = d.day\n     AND c.exclude_reason = 'small_company')                                                AS \"WF3 small (of today's qualified)\",\n  -- WF3b LinkedIn fallback\n  (SELECT COUNT(*) FROM companies c WHERE (c.linkedin_searched_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"WF3b LinkedIn searches\",\n  (SELECT COUNT(*) FROM contacts ct WHERE ct.email_source = 'linkedin_brave'\n     AND (ct.created_at AT TIME ZONE 'Asia/Dubai')::date = d.day)                           AS \"WF3b person found\",\n  -- WF4 Apollo emails (credits)\n  (SELECT COALESCE(SUM(credits), 0) FROM today_credits)                                     AS \"WF4 Apollo credits used\",\n  (SELECT COUNT(DISTINCT t.contact_id) FROM today_credits t JOIN contacts ct ON ct.id = t.contact_id WHERE ct.email_status = 'verified') AS \"WF4 verified emails\",\n  (SELECT COUNT(DISTINCT t.contact_id) FROM today_credits t JOIN contacts ct ON ct.id = t.contact_id WHERE ct.status = 'needs_review') AS \"WF4 needs review\",\n  (SELECT COUNT(DISTINCT t.contact_id) FROM today_credits t JOIN contacts ct ON ct.id = t.contact_id WHERE ct.status = 'no_email') AS \"WF4 no email\",\n  (SELECT COALESCE(SUM(l.credits), 0) FROM apollo_credit_log l, cycle\n     WHERE l.used_at >= (cycle.start AT TIME ZONE 'Asia/Dubai'))                            AS \"Apollo credits this cycle (of 2500)\",\n  -- WF5 approval + sending\n  (SELECT jsonb_array_length(items) FROM batch)                                             AS \"WF5 emails offered\",\n  (SELECT CASE WHEN status = 'done' THEN 'approved' WHEN expires_at < NOW() THEN 'expired' ELSE 'waiting' END FROM batch) AS \"WF5 approval\",\n  (SELECT jsonb_array_length(COALESCE(picks, '[]'::jsonb)) FROM batch)                      AS \"WF5 ticked\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'intro' AND status = 'sent')                 AS \"Intros sent\",\n  (SELECT COUNT(*) FROM log_today WHERE kind LIKE 'followup%' AND status = 'sent')          AS \"Follow-ups sent\",\n  (SELECT COUNT(*) FROM log_today WHERE kind LIKE 'followup%' AND status = 'skipped')       AS \"Follow-ups skipped\",\n  -- WF7 replies\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply')                                     AS \"Replies (all)\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply' AND subject IN ('meeting_request', 'meeting_confirmed')) AS \"Meeting replies\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply' AND subject IN ('registration', 'info_request', 'referral')) AS \"Positive replies\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply' AND subject IN ('not_interested', 'unsubscribe')) AS \"Negative / unsubscribe\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply' AND subject = 'bounce')              AS \"Bounces\",\n  (SELECT COUNT(*) FROM log_today WHERE kind = 'reply' AND subject IN ('out_of_office', 'auto_reply')) AS \"Auto replies\",\n  -- totals and health\n  (SELECT COUNT(*) FROM companies c WHERE c.emailed_at IS NOT NULL)                         AS \"Total companies contacted\",\n  (SELECT COUNT(*) FROM automation_errors e WHERE (e.created_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"Errors today\",\n  (SELECT string_agg(DISTINCT e.workflow, ', ') FROM automation_errors e WHERE (e.created_at AT TIME ZONE 'Asia/Dubai')::date = d.day) AS \"Failed workflows\"\nFROM d;\n",
+        "options": {}
+      }
+    },
+    {
+      "id": "9a65eb3f-1ca8-42ff-a8a8-b34da208b3fc",
+      "name": "Run Now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "071c52b4-81e4-401f-89eb-2a849ae3019b",
+      "name": "Write Daily Log Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        480,
+        100
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": 1313509109
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "Date"
+          ],
+          "schema": []
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ff70f50b-cebf-488e-b3d2-609e078a2c40",
+      "name": "Build Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Daily summary: a short readable text for Telegram and the Daily Summary tab, plus health warnings.\nconst r = $('Collect Daily Metrics').first().json;\nconst num = k => Number(r[k] || 0);\nconst lines = [\n  `WF1 discovery: ${num('WF1 new companies')} new companies (queue waiting: ${num('Queue waiting (WF2)')})`,\n  `WF2 Gemini: ${num('WF2 checked by Gemini')} checked, ${num('WF2 rejected by Gemini')} rejected, ${num('WF2 with inbox email')} with an inbox email`,\n  `WF3 Apollo: ${num('WF3 large companies searched')} companies searched, person found in ${num('WF3 person found')}`,\n  `WF3b LinkedIn: ${num('WF3b LinkedIn searches')} searched, ${num('WF3b person found')} found`,\n  `WF4 Apollo credits: ${num('WF4 Apollo credits used')} today, ${num('Apollo credits this cycle (of 2500)')}/2500 this cycle (verified ${num('WF4 verified emails')}, review ${num('WF4 needs review')}, no email ${num('WF4 no email')})`,\n  `WF5 approval: ${r['WF5 emails offered'] ?? 0} offered, ${r['WF5 approval'] ?? 'no batch'}, ${r['WF5 ticked'] ?? 0} ticked`,\n  `Sent: ${num('Intros sent')} intros, ${num('Follow-ups sent')} follow-ups (${num('Follow-ups skipped')} skipped)`,\n  `WF7 replies: ${num('Replies (all)')} (meetings ${num('Meeting replies')}, positive ${num('Positive replies')}, negative ${num('Negative / unsubscribe')}, bounces ${num('Bounces')}, auto ${num('Auto replies')})`,\n  `Total companies contacted so far: ${num('Total companies contacted')}`,\n];\nconst warnings = [];\nif (num('Errors today') > 0) warnings.push(`${num('Errors today')} workflow error(s): ${r['Failed workflows']}`);\nif (r['WF5 approval'] === 'expired') warnings.push('Approval page was not answered (emails roll to tomorrow)');\nif (r['WF5 approval'] == null) warnings.push('No approval page today (nothing ready to send)');\nif (num('Queue waiting (WF2)') === 0) warnings.push('Discovery queue is empty');\nif (num('WF2 checked by Gemini') === 0 && num('Queue waiting (WF2)') > 0) warnings.push('WF2 checked no companies although the queue is not empty');\nif (num('Bounces') > 0) warnings.push(`${num('Bounces')} bounce(s): check the addresses`);\nif (num('Apollo credits this cycle (of 2500)') > 2300) warnings.push('Apollo credits for this cycle are almost used up');\nconst status = warnings.length ? (num('Errors today') > 0 ? 'ERRORS' : 'CHECK') : 'OK';\nconst plain = lines.join('\\n');\nconst esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst text = esc(`📊 Acme daily log ${r['Date']} (${status})\\n${plain}\\n` +\n  (warnings.length ? '\\n⚠️ ' + warnings.join('\\n⚠️ ') : '\\n✅ No issues'));\nreturn [{ json: { Date: r['Date'], Status: status, Summary: plain, Warnings: warnings.join('\\n') || 'none', text } }];\n"
+      }
+    },
+    {
+      "id": "8010a2a3-81ac-4021-9d29-5d7edc0a6f83",
+      "name": "Send Summary To Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "REVIEWER_1_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      }
+    },
+    {
+      "id": "381d661c-95e0-408b-9be6-75b003bfa6e9",
+      "name": "Write Daily Summary Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [
+            "Date"
+          ],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Date",
+              "id": "Date",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Status",
+              "id": "Status",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Summary",
+              "id": "Summary",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Warnings",
+              "id": "Warnings",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "Date": "={{ $json.Date }}",
+            "Status": "={{ $json.Status }}",
+            "Summary": "={{ $json.Summary }}",
+            "Warnings": "={{ $json.Warnings }}"
+          }
+        },
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "operation": "appendOrUpdate",
+        "options": {},
+        "resource": "sheet",
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": 429629410
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every Day 23:50": {
+      "main": [
+        [
+          {
+            "node": "Collect Daily Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect Daily Metrics": {
+      "main": [
+        [
+          {
+            "node": "Write Daily Log Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Now": {
+      "main": [
+        [
+          {
+            "node": "Collect Daily Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Daily Log Row": {
+      "main": [
+        [
+          {
+            "node": "Build Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Summary To Admin",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Write Daily Summary Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

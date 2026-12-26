@@ -1,0 +1,891 @@
+{
+  "name": "WF5b · Approval Page + Send",
+  "nodes": [
+    {
+      "id": "46a0630e-db2e-4fe1-ba7f-abe42b567c3b",
+      "name": "Open Approval Page",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -300
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "acme-approve",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "e3aad6ef-c419-4f16-aa9c-2101b0276320",
+      "name": "Load Batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        -300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Loads one approval batch for the page (id + token must match).\nSELECT id, token, status, (expires_at < NOW()) AS expired, items\nFROM outreach_batch\nWHERE id = CASE WHEN $1::text ~ '^[0-9]+$' THEN $1::text::int END\n  AND token = $2::text;",
+        "options": {
+          "queryReplacement": "={{ [String($json.query.b || ''), String($json.query.t || '')] }}"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "96069657-8650-4f33-ab42-588729889a2c",
+      "name": "Render Page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        -300
+      ],
+      "parameters": {
+        "jsCode": "// Renders the approval page for one batch (mobile friendly, checkboxes, email previews).\nconst LOGO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';\nconst b = $input.first().json || {};\nconst esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst shell = (title, inner) => `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>${esc(title)}</title><style>\nbody{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:0;background:#f5f5f4;color:#111}\n.wrap{max-width:820px;margin:0 auto;padding:20px}\nh1{font-size:20px;margin:8px 0 4px} .sub{color:#555;margin:0 0 16px}\n.card{background:#fff;border:1px solid #e2e2e0;border-radius:10px;padding:14px 16px;margin:0 0 12px}\n.row{display:flex;gap:12px;align-items:flex-start} .row input{width:22px;height:22px;margin-top:2px;flex:none}\n.lbl{font-weight:600} .meta{color:#666;font-size:13px;margin-top:2px}\ndetails{margin-top:10px} summary{cursor:pointer;color:#2457c5;font-size:14px}\n.mail{border-top:1px solid #eee;margin-top:10px;padding-top:10px;overflow-x:auto}\n.bar{position:sticky;bottom:0;background:#f5f5f4;padding:12px 0;display:flex;gap:10px;flex-wrap:wrap}\nbutton{font-size:16px;padding:12px 18px;border-radius:8px;border:1px solid #111;background:#fff;cursor:pointer}\nbutton.primary{background:#111;color:#fff}\n.rej{display:block;margin:8px 0 0 34px;font-size:13px;color:#a33} .rej input{vertical-align:middle;margin-right:4px}\n.note{background:#fff;border:1px solid #e2e2e0;border-radius:10px;padding:24px;margin-top:40px;text-align:center}\n</style></head><body><div class=\"wrap\"><img src=\"${LOGO}\" alt=\"ACME\" width=\"90\" style=\"margin-top:6px\">${inner}</div></body></html>`;\n\nif (!b.id) return [{ json: { html: shell('Not found', '<div class=\"note\"><h1>Link not valid</h1><p>This approval link is not valid.</p></div>') } }];\nif (b.status !== 'pending') return [{ json: { html: shell('Already handled', '<div class=\"note\"><h1>Already handled</h1><p>Another reviewer already submitted this batch. Check Telegram for what was sent.</p></div>') } }];\nif (b.expired) return [{ json: { html: shell('Expired', '<div class=\"note\"><h1>Link expired</h1><p>Nothing was sent. These emails will come back in the next daily batch.</p></div>') } }];\n\nconst items = typeof b.items === 'string' ? JSON.parse(b.items) : (b.items || []);\nconst cards = items.map((e, i) => `<div class=\"card\"><label class=\"row\"><input type=\"checkbox\" name=\"pick\" value=\"${i}\" onchange=\"if(this.checked){const r=this.closest('.card').querySelector('input[name=reject]');if(r)r.checked=false}\">\n<div><div class=\"lbl\">${esc(e.label)}</div><div class=\"meta\">${esc(e.type)}${e.subject ? '' : ' \\u00b7 reply in the same thread'}${e.kind === 'referral' ? ' \\u00b7 <b>referral</b> from ' + esc(e.referred_by || 'the company') : ''}</div><div class=\"meta\"><b>To:</b> ${esc(e.to)}${e.cc ? ' &nbsp; <b>CC:</b> ' + esc(e.cc) : ''}</div></div></label>\n${String(e.kind).startsWith('followup') ? '' : `<label class=\"rej\"><input type=\"checkbox\" name=\"reject\" value=\"${i}\" onchange=\"if(this.checked){this.closest('.card').querySelector('input[name=pick]').checked=false}\"> Reject: never email this company</label>`}\n<details><summary>Show email</summary><div class=\"mail\">${e.subject ? `<p><b>Subject:</b> ${esc(e.subject)}</p>` : ''}${String(e.body || '').split('cid:acmelogo').join(LOGO)}</div></details></div>`).join('');\n\nconst html = shell('Acme outreach approval', `<h1>Today's emails (${items.length})</h1>\n<p class=\"sub\">Tick the emails to send, then press Send selected. Unticked emails are not sent today and come back in a later batch. Tick Reject only to drop a company for good. The first reviewer to submit decides.</p>\n<form method=\"POST\"><input type=\"hidden\" name=\"b\" value=\"${esc(b.id)}\"><input type=\"hidden\" name=\"t\" value=\"${esc(b.token)}\">\n${cards}\n<div class=\"bar\"><button type=\"button\" onclick=\"document.querySelectorAll('input[name=pick]').forEach(c=>c.checked=true)\">Select all</button>\n<button type=\"button\" onclick=\"document.querySelectorAll('input[name=pick]').forEach(c=>c.checked=false)\">Clear</button>\n<button class=\"primary\" type=\"submit\" onclick=\"return confirm('Send the selected emails now?')\">Send selected</button></div></form>`);\nreturn [{ json: { html } }];\n\n"
+      }
+    },
+    {
+      "id": "11095523-c740-4566-ac08-09623a6203b1",
+      "name": "Show Page",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        -300
+      ],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "812ce0a9-c826-42dc-a60c-b3a41758c339",
+      "name": "Approval Submitted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "acme-approve",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "a80c1677-fdc0-4b8e-b0d2-7086114b513c",
+      "name": "Claim Batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Claims the batch once (the first submission wins) and returns today's warm-up allowance:\n-- emails actually sent today vs the daily cap (10/day from 26 Dec 2026 to 1 Jan 2027, then 20/day).\nUPDATE outreach_batch\nSET status = 'done', decided_at = NOW(), picks = $3::jsonb\nWHERE id = CASE WHEN $1::text ~ '^[0-9]+$' THEN $1::text::int END\n  AND token = $2::text AND status = 'pending' AND expires_at > NOW()\nRETURNING id, items, picks,\n  (CASE WHEN (NOW() AT TIME ZONE 'Asia/Dubai')::date < DATE '2027-01-02' THEN 10 ELSE 20 END) AS cap,\n  (SELECT COUNT(*) FROM email_log\n     WHERE status = 'sent' AND is_test = FALSE AND kind IN ('intro', 'referral', 'followup_1', 'followup_2')\n       AND (sent_at AT TIME ZONE 'Asia/Dubai')::date = (NOW() AT TIME ZONE 'Asia/Dubai')::date) AS sent_today;\n",
+        "options": {
+          "queryReplacement": "={{ [String($json.body.b || ''), String($json.body.t || ''), JSON.stringify([].concat($json.body.pick || []).map(String).concat([].concat($json.body.reject || []).map(x => 'r' + x)))] }}"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "868e83ce-0ea2-47e1-837f-340552c54d6d",
+      "name": "Read Approval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Turns the submitted page into one item per email. The batch was claimed atomically, so a second\n// submission (other reviewer, double click) changes nothing.\n// Warm-up: only as many ticked emails are sent as today's limit allows (follow-ups first, then\n// referrals, then intros). Extra ticked emails are postponed: nothing is recorded, they come back tomorrow.\nconst row = $input.first().json || {};\nconst page = (t, m) => `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${t}</title></head>\n<body style=\"font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f5f5f4;margin:0\"><div style=\"max-width:600px;margin:60px auto;background:#fff;border:1px solid #e2e2e0;border-radius:10px;padding:28px;text-align:center\"><h1 style=\"font-size:20px\">${t}</h1><p>${m}</p></div></body></html>`;\nif (!row.id) {\n  return [{ json: { claimed: false, html: page('Already handled', 'This batch was already submitted or has expired. Nothing more was sent.') } }];\n}\nconst items = typeof row.items === 'string' ? JSON.parse(row.items) : (row.items || []);\nconst picks = new Set((typeof row.picks === 'string' ? JSON.parse(row.picks) : (row.picks || [])).map(String));\nlet left = Math.max(Number(row.cap || 10) - Number(row.sent_today || 0), 0);\nconst rank = k => (String(k).startsWith('followup') ? 0 : k === 'referral' ? 1 : 2);\nconst order = items.map((e, i) => i).sort((a, b) => rank(items[a].kind) - rank(items[b].kind) || a - b);\nconst state = {};\nfor (const i of order) {\n  if (picks.has('r' + i) && !picks.has(String(i))) { state[i] = 'rejected'; continue; }\n  if (!picks.has(String(i))) { state[i] = 'unticked'; continue; }\n  if (left > 0) { state[i] = 'send'; left--; } else state[i] = 'postponed';\n}\nconst nSend = Object.values(state).filter(s => s === 'send').length;\nconst nLater = Object.values(state).filter(s => s === 'postponed').length;\nconst html = page('Done \\u2705', `${nSend} email(s) are being sent now from sender@example.com.` +\n  (nLater ? ` ${nLater} ticked email(s) are over today's warm-up limit (${row.cap}/day) and will come back tomorrow.` : '') +\n  ' You can close this page.');\nreturn items.map((e, i) => ({ json: { ...e,\n  approved: state[i] === 'send',\n  rejected: state[i] === 'rejected',\n  postponed: state[i] === 'postponed',\n  responded: state[i] !== 'postponed',     // postponed: no decision recorded, offered again tomorrow\n  claimed: true, batch_id: row.id, cap: Number(row.cap || 10), sent_today: Number(row.sent_today || 0), html } }));\n\n"
+      }
+    },
+    {
+      "id": "a7a5592e-cd43-47d2-975b-6c1d2fba3f90",
+      "name": "Show Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "86d74fdc-0c4c-4b7c-acf4-e57e764808a4",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cl",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b2cd246a-7133-4553-83d8-7e14ccf028b8",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "approved",
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5396665a-b547-4b30-b7c9-9679f00fd748",
+      "name": "Is Intro?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "intro",
+              "leftValue": "={{ $json.kind }}",
+              "operator": {
+                "operation": "notStartsWith",
+                "type": "string"
+              },
+              "rightValue": "followup"
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f90c8d97-42fe-42ab-91e5-fcd410e523c7",
+      "name": "Create Draft",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        -150
+      ],
+      "parameters": {
+        "resource": "draft",
+        "operation": "create",
+        "subject": "={{ $json.subject }}",
+        "bodyContent": "={{ $json.body }}",
+        "additionalFields": {
+          "bodyContentType": "html",
+          "ccRecipients": "={{ $json.cc || 'cc2@example.com, cc1@example.com' }}",
+          "toRecipients": "={{ $json.to }}"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "3510b6d9-e51b-44a4-8cf5-029748f81b25",
+      "name": "Attach Logo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -150
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.microsoft.com/v1.0/me/messages/{{ $json.id }}/attachments",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftOutlookOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"@odata.type\": \"#microsoft.graph.fileAttachment\", \"name\": \"acme-logo.png\", \"contentType\": \"image/png\", \"contentBytes\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\", \"isInline\": true, \"contentId\": \"acmelogo\"}",
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "079a1dd2-6913-4697-852c-6a8dd0c82aec",
+      "name": "Send Draft",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        1980,
+        -150
+      ],
+      "parameters": {
+        "resource": "draft",
+        "operation": "send",
+        "draftId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Create Draft').item.json.id }}"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "4fde9d38-99dc-4bae-be48-fd7c8eb13145",
+      "name": "Log Intro",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2420,
+        -300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH log AS (\n  INSERT INTO email_log (company_id, kind, to_emails, subject, outlook_id, conversation_id, is_test)\n  VALUES ($1::int, $9::text, $2::text, $3::text, $4::text, $5::text, $6::boolean)\n  RETURNING id\n), sent AS (\n  UPDATE contacts\n  SET status = 'emailed', last_emailed_at = NOW(), thread_id = $5::text\n  WHERE id IN ($7::int, $8::int) AND $6::boolean = FALSE\n  RETURNING id\n), co AS (\n  UPDATE companies\n  SET emailed_at = COALESCE(emailed_at, NOW()),\n      stage = CASE WHEN $9::text = 'intro' THEN 'contacted' ELSE stage END\n  WHERE id = $1::int AND $6::boolean = FALSE\n  RETURNING id\n)\nSELECT (SELECT id FROM log) AS log_id, (SELECT COUNT(*) FROM sent) AS contacts_marked, (SELECT COUNT(*) FROM co) AS company_marked;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$('Read Approval').item.json.company_id, $('Read Approval').item.json.real_to, $('Read Approval').item.json.subject, $('Create Draft').item.json.id, $('Create Draft').item.json.conversationId, $('Read Approval').item.json.is_test, $('Read Approval').item.json.person_contact_id, $('Read Approval').item.json.inbox_contact_id, $('Read Approval').item.json.kind] }}"
+        }
+      }
+    },
+    {
+      "id": "3139c2b4-560b-4a45-bb3a-450cfddb8abf",
+      "name": "Find Thread Messages",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        150
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 50,
+        "output": "raw",
+        "filtersUI": {
+          "values": {
+            "filterBy": "filters",
+            "filters": {
+              "custom": "=conversationId eq '{{ $json.conversation_id }}'",
+              "readStatus": "both"
+            }
+          }
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "5850b7f2-3fde-42ce-929c-cbabe8220209",
+      "name": "Pick Message To Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        150
+      ],
+      "parameters": {
+        "jsCode": "// For each approved follow-up, picks the latest message we sent in that thread to reply to.\nconst fus = $('Is Intro?').all(1);   // false branch = follow-ups\nconst me = 'sender@example.com';\nconst best = {};\nfor (const it of $input.all()) {\n  const idx = (it.pairedItem && it.pairedItem.item) || 0;\n  const m = it.json;\n  if (!m.id || m.isDraft) continue;\n  const from = ((m.from && m.from.emailAddress && m.from.emailAddress.address) || '').toLowerCase();\n  if (from && from !== me) continue;\n  const t = m.sentDateTime || m.receivedDateTime || '';\n  if (!best[idx] || t > best[idx].t) best[idx] = { id: m.id, t };\n}\nreturn fus.map((f, i) => best[i] ? { json: { ...f.json, reply_to_id: best[i].id }, pairedItem: { item: i } } : null)\n          .filter(Boolean);\n"
+      }
+    },
+    {
+      "id": "aee81f97-80c5-447e-a57b-63f3f2e937ec",
+      "name": "Reply Draft In Thread",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        1980,
+        150
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "reply",
+        "messageId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.reply_to_id }}"
+        },
+        "replyToSenderOnly": true,
+        "message": "={{ $json.body }}",
+        "additionalFields": {
+          "bodyContentType": "html",
+          "ccRecipients": "={{ $json.cc || 'cc2@example.com, cc1@example.com' }}",
+          "toRecipients": "={{ $json.to }}"
+        },
+        "options": {
+          "saveAsDraft": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "5b771e5b-432c-4b6a-bc5f-f1d988b920b7",
+      "name": "Attach Logo To Follow-up",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        150
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.microsoft.com/v1.0/me/messages/{{ $json.id }}/attachments",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftOutlookOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"@odata.type\": \"#microsoft.graph.fileAttachment\", \"name\": \"acme-logo.png\", \"contentType\": \"image/png\", \"contentBytes\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\", \"isInline\": true, \"contentId\": \"acmelogo\"}",
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "34803c61-9361-4233-8de8-5e80c17d8772",
+      "name": "Send Follow-up",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2.1,
+      "position": [
+        2420,
+        150
+      ],
+      "parameters": {
+        "resource": "draft",
+        "operation": "send",
+        "draftId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Reply Draft In Thread').item.json.id }}"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ec4cc732-93a6-44d5-b61d-12036442850b",
+      "name": "Log Follow-up",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH log AS (\n  INSERT INTO email_log (company_id, kind, to_emails, subject, outlook_id, conversation_id, is_test)\n  VALUES ($1::int, $2::text, $3::text, 'reply', $4::text, $5::text, $6::boolean)\n  RETURNING id\n), c AS (\n  UPDATE contacts SET followups_sent = COALESCE(followups_sent, 0) + 1, last_emailed_at = NOW()\n  WHERE company_id = $1::int AND status = 'emailed' AND $6::boolean = FALSE\n  RETURNING id\n)\nSELECT (SELECT id FROM log) AS log_id, (SELECT COUNT(*) FROM c) AS contacts_updated;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$('Pick Message To Reply').item.json.company_id, $('Pick Message To Reply').item.json.kind, $('Pick Message To Reply').item.json.real_to, $('Pick Message To Reply').item.json.reply_to_id, $('Pick Message To Reply').item.json.conversation_id, $('Pick Message To Reply').item.json.is_test] }}"
+        }
+      }
+    },
+    {
+      "id": "de01f8e3-2953-493c-9dd7-5b5587865fc4",
+      "name": "Save Review Decision",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        220
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Ticked + sent intros: approved. Reject box ticked: rejected for good (never offered again).\n-- Unticked (no Reject): just not today; offered again in a later batch (20-hour pause).\n-- Unticked follow-ups: logged as skipped (the next follow-up follows on schedule).\nWITH rev AS (\n  UPDATE companies\n  SET review_status = CASE WHEN $2::boolean THEN 'approved'\n                           WHEN $8::boolean AND $5::text = 'referral' THEN 'rejected_referral'\n                           WHEN $8::boolean THEN 'rejected'\n                           ELSE COALESCE(NULLIF(review_status, 'later'), 'later') END,\n      last_reviewed_at = NOW()\n  WHERE id = $1::int AND $5::text IN ('intro', 'referral') AND $3::boolean AND NOT $4::boolean\n    AND ($5::text = 'intro' OR $8::boolean)\n  RETURNING id\n), skip AS (\n  INSERT INTO email_log (company_id, kind, to_emails, conversation_id, status, is_test)\n  SELECT $1::int, $5::text, $6::text, $7::text, 'skipped', $4::boolean\n  WHERE $5::text LIKE 'followup%' AND $3::boolean AND NOT $2::boolean\n  RETURNING id\n)\nSELECT (SELECT COUNT(*) FROM rev) AS reviewed, (SELECT COUNT(*) FROM skip) AS skipped;\n",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.company_id, $json.approved, $json.responded, $json.is_test, $json.kind, $json.real_to, $json.conversation_id, !!$json.rejected] }}"
+        }
+      }
+    },
+    {
+      "id": "4c56b60d-3fd2-479d-bc82-be79bf561c38",
+      "name": "Build Decision Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        350
+      ],
+      "parameters": {
+        "jsCode": "// Tells both reviewers what was decided (sent now, postponed by the warm-up limit, not sent).\nconst items = $input.all().map(i => i.json);\nconst sent = items.filter(i => i.approved);\nconst later = items.filter(i => i.postponed);\nconst rej = items.filter(i => i.rejected);\nconst no = items.length - sent.length - later.length - rej.length;\nconst esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst cap = items[0] ? items[0].cap : 10;\nconst lines = [`✅ Approval received: sending ${sent.length} email(s) now (warm-up limit ${cap}/day).`];\nlines.push(...sent.slice(0, 15).map(i => '• ' + esc(i.label) + (i.cc ? ` (CC ${esc(i.cc)})` : '')));\nif (sent.length > 15) lines.push(`…and ${sent.length - 15} more`);\nif (later.length) lines.push('', `⏳ ${later.length} ticked email(s) are over today's limit and will come back tomorrow:`, ...later.slice(0, 10).map(i => '• ' + esc(i.label)));\nif (rej.length) lines.push('', `🚫 ${rej.length} rejected for good:`, ...rej.slice(0, 15).map(i => '• ' + esc(i.label)));\nif (no) lines.push('', `${no} not ticked: not sent today, they come back in a later batch.`);\nreturn ['REVIEWER_1_CHAT_ID', 'REVIEWER_2_CHAT_ID'].map(chat_id => ({ json: { chat_id, text: lines.join('\\n') } }));\n\n"
+      }
+    },
+    {
+      "id": "b96775ea-ace0-43b3-91cd-17c77b6a5d08",
+      "name": "Tell Reviewers",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        350
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      }
+    },
+    {
+      "id": "4a993c3b-65fe-4441-bade-ba61834feb47",
+      "name": "Intro Sent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        -300
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ok",
+              "leftValue": "={{ $json.success }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "05061c5c-aa52-4ec4-9a8b-bb89fca1d08b",
+      "name": "Follow-up Sent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ok",
+              "leftValue": "={{ $json.success }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "68509405-85de-4470-b296-be7e8335249b",
+      "name": "Report Failed Sends",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        450
+      ],
+      "parameters": {
+        "jsCode": "// Any email that could not be created or sent: tell both reviewers. The other emails carry on;\n// a failed email is not recorded, so it is offered again on the next approval page.\nconst esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst lines = $input.all().map((it, i) => {\n  const e = $('Read Approval').itemMatching(i).json;\n  const err = it.json.error ? (it.json.error.message || JSON.stringify(it.json.error)) : 'send did not confirm';\n  return `• ${esc(e.label)}\\n  ${esc(String(err).slice(0, 200))}`;\n});\nconst text = `❌ ${lines.length} email(s) could not be sent (they will be offered again tomorrow):\\n` + lines.join('\\n');\nreturn ['REVIEWER_1_CHAT_ID', 'REVIEWER_2_CHAT_ID'].map(chat_id => ({ json: { chat_id, text } }));\n"
+      }
+    },
+    {
+      "id": "c4aadf45-fa69-46bd-be11-70e5cbc50ebc",
+      "name": "Tell Reviewers About Failures",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2860,
+        450
+      ],
+      "parameters": {
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        },
+        "chatId": "={{ $json.chat_id }}",
+        "operation": "sendMessage",
+        "resource": "message",
+        "text": "={{ $json.text }}"
+      }
+    }
+  ],
+  "connections": {
+    "Open Approval Page": {
+      "main": [
+        [
+          {
+            "node": "Load Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Batch": {
+      "main": [
+        [
+          {
+            "node": "Render Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Page": {
+      "main": [
+        [
+          {
+            "node": "Show Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Submitted": {
+      "main": [
+        [
+          {
+            "node": "Claim Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Batch": {
+      "main": [
+        [
+          {
+            "node": "Read Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Approval": {
+      "main": [
+        [
+          {
+            "node": "Show Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Show Result": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Save Review Decision",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build Decision Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Is Intro?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Intro?": {
+      "main": [
+        [
+          {
+            "node": "Create Draft",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Find Thread Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Draft": {
+      "main": [
+        [
+          {
+            "node": "Attach Logo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Logo": {
+      "main": [
+        [
+          {
+            "node": "Send Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Thread Messages": {
+      "main": [
+        [
+          {
+            "node": "Pick Message To Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Message To Reply": {
+      "main": [
+        [
+          {
+            "node": "Reply Draft In Thread",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Draft In Thread": {
+      "main": [
+        [
+          {
+            "node": "Attach Logo To Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Logo To Follow-up": {
+      "main": [
+        [
+          {
+            "node": "Send Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Decision Messages": {
+      "main": [
+        [
+          {
+            "node": "Tell Reviewers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Draft": {
+      "main": [
+        [
+          {
+            "node": "Intro Sent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intro Sent?": {
+      "main": [
+        [
+          {
+            "node": "Log Intro",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report Failed Sends",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Follow-up": {
+      "main": [
+        [
+          {
+            "node": "Follow-up Sent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Follow-up Sent?": {
+      "main": [
+        [
+          {
+            "node": "Log Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report Failed Sends",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Failed Sends": {
+      "main": [
+        [
+          {
+            "node": "Tell Reviewers About Failures",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

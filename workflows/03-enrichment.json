@@ -1,0 +1,331 @@
+{
+  "name": "WF2 · Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 10
+            }
+          ]
+        }
+      },
+      "id": "5800b7de-fdfe-488c-8173-4160c4d6f089",
+      "name": "Daily Processing",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        640,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, name, domain, website, country, type, priority, size_band\nFROM companies\nWHERE (stage IS NULL OR stage = 'scraped')\n  AND excluded = FALSE\n  AND is_large IS NOT NULL          -- size band checked by WF1b first (under 50 already removed)\nORDER BY CASE WHEN country IN ('UAE', 'KSA', 'Kuwait') THEN 0 ELSE 1 END,\n         CASE size_band WHEN 'large' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,\n         priority, id\nLIMIT 20;\n",
+        "options": {}
+      },
+      "id": "c7b6573d-8572-4f40-81be-4c53f411c300",
+      "name": "Get Pending Companies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        864,
+        128
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.website }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Moacme/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 5
+            }
+          },
+          "allowUnauthorizedCerts": true,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "html"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "b2c1a85d-90c4-49f8-8ab0-93774a504c72",
+      "name": "Fetch Homepage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1088,
+        128
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads each company's homepage: finds emails, a short description, and the contact page link.\n\n// Decodes Cloudflare-protected emails (many UAE sites hide emails this way)\nfunction decodeCf(hex) {\n  const key = parseInt(hex.substr(0, 2), 16);\n  let out = '';\n  for (let i = 2; i < hex.length; i += 2)\n    out += String.fromCharCode(parseInt(hex.substr(i, 2), 16) ^ key);\n  return out;\n}\n\n// Very big pages (embedded images, huge scripts) once froze this step: cut images out and keep at most ~600 KB.\nfunction slim(html) {\n  let s = String(html || '').replace(/data:[a-z]+\\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\\/=]+/gi, ' ');\n  if (s.length > 600000) s = s.slice(0, 400000) + ' ' + s.slice(-200000);\n  return s;\n}\n\nfunction extractEmails(html) {\n  html = slim(html);\n  const found = new Set();\n  const text = html\n    .replace(/\\\\u003[ce]/gi, ' ')          // Next.js-style escaped < and >\n    .replace(/&#64;|&#x40;/gi, '@');\n  (text.match(/[A-Z0-9._%+-]{1,64}@(?:[A-Z0-9-]{1,63}\\.){1,8}[A-Z]{2,24}(?![A-Z0-9-])/gi) || [])\n    .forEach(e => found.add(e.toLowerCase()));\n  for (const m of html.matchAll(/data-cfemail=\"([0-9a-f]+)\"/gi)) found.add(decodeCf(m[1]).toLowerCase());\n  for (const m of html.matchAll(/email-protection#([0-9a-f]+)/gi)) found.add(decodeCf(m[1]).toLowerCase());\n  return [...found].filter(e =>\n    !/\\.(png|jpe?g|gif|svg|webp|css|js)$/.test(e) &&\n    !/(example\\.|sentry|wixpress|yourdomain|domain\\.com|email\\.com|godaddy)/.test(e));\n}\n\nfunction pageText(html) {\n  const decode = s => s.replace(/&amp;/g, '&').replace(/&#0?39;|&apos;/g, \"'\").replace(/&quot;/g, '\"');\n  const pick = re => decode(((html.match(re) || [])[1] || '').trim());\n  const body = html\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')\n    .replace(/\\s+/g, ' ').trim();\n  return {\n    title: pick(/<title[^>]*>([\\s\\S]*?)<\\/title>/i),\n    meta: pick(/<meta[^>]+name=[\"']description[\"'][^>]*content=[\"']([^\"']*)[\"']/i),\n    body: body.slice(0, 2000),\n  };\n}\n\nfunction findContactUrl(html, website) {\n  const m = html.match(/href=[\"'](?!mailto:|tel:)([^\"']*(?:contact|get-in-touch|reach-us|enquir)[^\"']*)[\"']/i);\n  if (!m) return website + '/contact-us';\n  const h = m[1];\n  if (/^https?:\\/\\//i.test(h)) return h;\n  if (h.startsWith('//')) return 'https:' + h;\n  if (h.startsWith('/')) return website + h;\n  return website + '/' + h;\n}\n\nreturn $input.all().map((item, i) => {\n  const c = $('Get Pending Companies').itemMatching(i).json;   // the company this page belongs to\n  const html = slim(typeof item.json.html === 'string' ? item.json.html : '');\n  const t = pageText(html);\n  return {\n    json: {\n      company_id: c.id,\n      name: c.name,\n      domain: c.domain,\n      website: c.website,\n      country: c.country,\n      type: c.type,\n      priority: c.priority,\n      site_loaded: html.length > 0,\n      home_emails: extractEmails(html),\n      title: t.title,\n      meta_description: t.meta,\n      page_text: t.body,\n      contact_url: findContactUrl(html, c.website),\n    },\n  };\n});\n\n"
+      },
+      "id": "c1fb35ce-fab2-49b1-89a6-133c98e8a0c7",
+      "name": "Extract Website Info",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1296,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.contact_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Moacme/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 5
+            }
+          },
+          "allowUnauthorizedCerts": true,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "contact_html"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "02d2a1b6-42ea-4289-b76e-023b63eb2848",
+      "name": "Fetch Contact Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        128
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combines emails from the homepage + contact page, picks the best one to send to,\n// and prepares everything to save in the database.\n\nfunction decodeCf(hex) {\n  const key = parseInt(hex.substr(0, 2), 16);\n  let out = '';\n  for (let i = 2; i < hex.length; i += 2)\n    out += String.fromCharCode(parseInt(hex.substr(i, 2), 16) ^ key);\n  return out;\n}\n\n// Very big pages (embedded images, huge scripts) once froze this step: cut images out and keep at most ~600 KB.\nfunction slim(html) {\n  let s = String(html || '').replace(/data:[a-z]+\\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\\/=]+/gi, ' ');\n  if (s.length > 600000) s = s.slice(0, 400000) + ' ' + s.slice(-200000);\n  return s;\n}\n\nfunction extractEmails(html) {\n  html = slim(html);\n  const found = new Set();\n  const text = html\n    .replace(/\\\\u003[ce]/gi, ' ')\n    .replace(/&#64;|&#x40;/gi, '@');\n  (text.match(/[A-Z0-9._%+-]{1,64}@(?:[A-Z0-9-]{1,63}\\.){1,8}[A-Z]{2,24}(?![A-Z0-9-])/gi) || [])\n    .forEach(e => found.add(e.toLowerCase()));\n  for (const m of html.matchAll(/data-cfemail=\"([0-9a-f]+)\"/gi)) found.add(decodeCf(m[1]).toLowerCase());\n  for (const m of html.matchAll(/email-protection#([0-9a-f]+)/gi)) found.add(decodeCf(m[1]).toLowerCase());\n  return [...found].filter(e =>\n    !/\\.(png|jpe?g|gif|svg|webp|css|js)$/.test(e) &&\n    !/(example\\.|sentry|wixpress|yourdomain|domain\\.com|email\\.com|godaddy)/.test(e));\n}\n\n// Best first: tenders/bids/procurement -> BD/projects -> general inbox\nconst TIERS = [\n  /^(tenders?|bids?|bidding|procurement|proposals?|prequal\\w*|vendors?|suppliers?|registration)@/,\n  /^(bd|business\\w*|sales|projects?|marketing)@/,\n  /^(info|contact|enquir\\w*|inquir\\w*|hello|mail|office|admin|uae|dubai|ksa|riyadh)@/,\n];\nconst AVOID = /^(careers?|jobs?|hr|recruit\\w*|cv|noreply|no-reply|donotreply|privacy|webmaster|support|accounts?|finance)@/;\n\nfunction score(email, domain) {\n  let tier = TIERS.findIndex(re => re.test(email));\n  if (tier === -1) tier = 3;                                   // personal names etc.\n  const onDomain = email.endsWith('@' + domain) || email.endsWith('.' + domain);\n  return tier + (onDomain ? 0 : 0.5);                           // prefer the company's own domain\n}\n\nreturn $input.all().map((item, i) => {\n  const c = $('Extract Website Info').itemMatching(i).json;   // the company this item belongs to\n  const contactHtml = typeof item.json.contact_html === 'string' ? item.json.contact_html : '';\n  const emails = [...new Set([...c.home_emails, ...extractEmails(contactHtml)])]\n    .filter(e => !AVOID.test(e));\n  emails.sort((a, b) => score(a, c.domain) - score(b, c.domain));\n\n  const description = [c.title, c.meta_description, c.page_text]\n    .filter(Boolean).join(' | ').slice(0, 2500);\n\n  return {\n    json: {\n      company_id: c.company_id,\n      name: c.name,\n      domain: c.domain,\n      website: c.website,\n      country: c.country,\n      type: c.type,\n      priority: c.priority,\n      generic_email: emails[0] || null,\n      all_emails: emails.join(', '),\n      description,\n      site_loaded: c.site_loaded,\n    },\n  };\n});\n\n"
+      },
+      "id": "e2a2da89-707e-42f1-a782-40fae2d0608e",
+      "name": "Pick Best Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1744,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE companies\nSET generic_email  = $2,\n    all_emails     = $3,\n    description    = $4,\n    site_loaded    = $5,\n    stage          = $6,\n    type           = COALESCE($7, type),\n    excluded       = $8,\n    exclude_reason = $9,\n    clean_name     = $10,\n    city           = COALESCE($11, city),\n    country        = COALESCE($12, country),\n    confidence     = $13,\n    qualify_note   = $14,\n    qualified_at   = CASE WHEN $6 = 'scraped' THEN NULL ELSE NOW() END\nWHERE id = $1\nRETURNING id, COALESCE(clean_name, name) AS company, type, stage, exclude_reason, generic_email;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.company_id, $json.generic_email, $json.all_emails, $json.description, $json.site_loaded, $json.stage, $json.type, $json.excluded, $json.exclude_reason, $json.clean_name, $json.city, $json.country, $json.confidence, $json.note] }}"
+        }
+      },
+      "id": "cf480183-cb0e-4b59-91ee-3f1900e425ff",
+      "name": "Save Website Info",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2640,
+        128
+      ]
+    },
+    {
+      "id": "fd8da165-d63c-4adc-adf3-b4ccf78b5821",
+      "name": "Build Qualification Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1968,
+        128
+      ],
+      "parameters": {
+        "jsCode": "// Packs today's companies into ONE Gemini request (1 API call a day instead of 20).\n// Each company carries its Apollo size band (large 250+, medium 50-249, unknown) from WF1b.\nconst bands = {};\nfor (const it of $('Get Pending Companies').all()) bands[String(it.json.id)] = it.json.size_band || 'unknown';\nconst companies = $input.all().map(item => {\n  const c = item.json;\n  return {\n    company_id: c.company_id,\n    name: c.name,\n    website: c.website,\n    search_country: c.country,\n    search_type_guess: c.type,\n    apollo_size_band: bands[String(c.company_id)] || 'unknown',\n    emails_found: c.all_emails || '',\n    website_loaded: c.site_loaded,\n    website_text: (c.description || '').slice(0, 2000),\n  };\n});\n\nconst prompt =\n  'Classify each company below for Acme Studio, a Dubai landscape architecture studio looking for clients that deliver LARGE projects in the UAE, KSA, Kuwait, Qatar, Egypt and Oman.\\n' +\n  'Return ONLY a JSON array, one object per company, in this exact shape:\\n' +\n  '{\"company_id\": number, \"is_target\": boolean, \"type\": \"consultancy\" | \"masterplanner\" | \"developer\" | \"main_contractor\" | \"landscape_contractor\" | \"pmc\" | null, ' +\n  '\"project_scale\": \"large\" | \"medium\" | \"small\" | \"unknown\", ' +\n  '\"exclude_reason\": null | \"landscape_design_studio\" | \"government\" | \"outside_uae_ksa\" | \"not_target_type\" | \"not_a_company\" | \"no_website_info\" | \"small_projects\", ' +\n  '\"clean_name\": string, \"city\": string | null, \"country\": \"UAE\" | \"KSA\" | \"Kuwait\" | \"Qatar\" | \"Egypt\" | \"Oman\" | \"OTHER\", \"confidence\": number between 0 and 1, \"note\": string under 20 words}\\n\\n' +\n  'Companies:\\n' + JSON.stringify(companies, null, 1);\n\nreturn [{ json: { prompt, company_count: companies.length } }];\n"
+      }
+    },
+    {
+      "id": "6022e7a3-ae6c-43b7-bf9d-190ebe161298",
+      "name": "Gemini Qualify Companies",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        2192,
+        128
+      ],
+      "parameters": {
+        "builtInTools": {},
+        "jsonOutput": true,
+        "messages": {
+          "values": [
+            {
+              "content": "={{ $json.prompt }}",
+              "role": "user"
+            }
+          ]
+        },
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "models/gemini-3-flash-preview"
+        },
+        "operation": "message",
+        "options": {
+          "maxOutputTokens": 32768,
+          "systemMessage": "You qualify leads for Acme Studio, a Dubai-based landscape architecture studio. Acme wants to be registered as a landscape consultant with, or partner with, built-environment firms that deliver LARGE projects in the UAE, Saudi Arabia (KSA), Kuwait, Qatar, Egypt and Oman.\n\nA company is a TARGET only if ALL are true:\n1. It is a real company (not a directory, news site, blog, event, job board or marketplace).\n2. It has an office or clear operations in the UAE, KSA, Kuwait, Qatar, Egypt or Oman.\n3. Its main business is one of these types:\n   - consultancy: architecture and/or engineering consultancy (A&E, MEP, structural, design and supervision, architect of record)\n   - masterplanner: master planning or urban design firm\n   - developer: real estate developer (master or private)\n   - main_contractor: main / general contractor, including design and build\n   - landscape_contractor: landscape construction, installation or maintenance contractor (they build landscapes; they are NOT competitors)\n   - pmc: project management consultancy for construction projects\n4. It is NOT excluded.\n\nEXCLUDE (is_target = false) with the matching exclude_reason:\n- landscape_design_studio: a studio whose MAIN business is landscape architecture or landscape design. These are Acme's competitors. A multidisciplinary architecture or engineering firm that lists landscape design as one of several services is NOT excluded: classify it as consultancy.\n- government: ministries, municipalities, government authorities and agencies, and other government entities. Government-owned companies that act as commercial developers are still developers.\n- outside_uae_ksa: no presence in the UAE, KSA, Kuwait, Qatar, Egypt or Oman.\n- not_target_type: interior design or fit-out only, suppliers, manufacturers, real estate brokers, facility management, events, and any business that is not one of the 6 types.\n- not_a_company: directories, articles, lists, news, job portals.\n- no_website_info: the website text is empty or too thin to decide AND the name gives no clear signal.\n\nOther fields:\n- clean_name: the company's proper name as it brands itself (e.g. \"Arkengineeringconsultant\" becomes \"ARK Engineering Consultant\"). No taglines.\n- city: main city in those countries if stated (Dubai, Abu Dhabi, Riyadh, Jeddah, Kuwait City, Doha, Cairo, Muscat...), else null.\n- country: \"UAE\", \"KSA\", \"Kuwait\", \"Qatar\", \"Egypt\", \"Oman\" or \"OTHER\" (the country of the office that matches the search; if several, the first of UAE, KSA, Kuwait, Qatar, Egypt, Oman).\n- confidence: your confidence in is_target and type, 0 to 1.\n- note: a few words on why.\n\nDecide from the website text, name, website domain and emails only. Do not invent facts. Return one object for every company_id you are given, and nothing but the JSON array.\n\nPROJECT SCALE (new rule):\nAcme only wants companies that work on LARGE projects. Head count is a hint, not the rule.\n- project_scale \"large\": clear signs of large work, e.g. masterplans, master communities, towers / high-rise, large mixed-use, hotels and resorts, hospitals, universities, airports, infrastructure, public realm, waterfronts, giga-projects (NEOM, Red Sea, Qiddiya, Diriyah, ROSHN, Expo, Lusail...), projects worth many millions, several countries or a long list of major clients.\n- \"medium\": mostly mid-size buildings (residential or commercial buildings, schools, compounds) with some larger work.\n- \"small\": mostly villas, small residential, small fit-out or small one-off jobs.\n- \"unknown\": the website does not say.\napollo_size_band (from Apollo): large = 250+ employees, medium = 50-249, unknown = Apollo has no size.\nDecide is_target like this:\n- large band: target unless the website clearly shows only small jobs.\n- medium band: target if project_scale is large or medium; exclude as small_projects if it is small.\n- unknown band: target if project_scale is large or medium; if the website gives no clue at all, exclude as small_projects only when the name and text suggest a small local office, otherwise keep it with low confidence.\nUse exclude_reason \"small_projects\" for companies you exclude because their work is too small.\n",
+          "temperature": 0.2,
+          "thinkingBudget": 1024
+        },
+        "resource": "text",
+        "simplify": true
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "65d817a2-9863-4003-947f-c33afdfbad52",
+      "name": "Parse Qualification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2416,
+        128
+      ],
+      "parameters": {
+        "jsCode": "// Reads Gemini's JSON answer and joins it back to each company by company_id.\nconst companies = $('Pick Best Email').all().map(i => i.json);\nconst TYPES = ['consultancy', 'masterplanner', 'developer', 'main_contractor', 'landscape_contractor', 'pmc'];\nconst COUNTRIES = ['UAE', 'KSA', 'Kuwait', 'Qatar', 'Egypt', 'Oman'];\n\n// Gemini's text answer (simplified output: content.parts[].text)\nconst g = $input.first().json;\nconst raw = (g.content && g.content.parts ? g.content.parts.map(p => p.text || '').join('') : '') || g.text || '';\nlet verdicts = [];\ntry {\n  const cleaned = raw.replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '').trim();\n  const parsed = JSON.parse(cleaned);\n  verdicts = Array.isArray(parsed) ? parsed : (parsed.companies || []);\n} catch (e) {\n  // answer cut off: keep every complete {...} object that did arrive; the rest stay 'scraped' and are retried\n  verdicts = (raw.match(/\\{[^{}]*\\}/g) || []).map(t => { try { return JSON.parse(t); } catch (_) { return null; } }).filter(Boolean);\n}\nconst byId = {};\nfor (const v of verdicts) if (v && v.company_id != null) byId[String(v.company_id)] = v;\n\nreturn companies.map(c => {\n  const v = byId[String(c.company_id)];\n  const base = {\n    company_id: c.company_id,\n    generic_email: c.generic_email,\n    all_emails: c.all_emails,\n    description: c.description,\n    site_loaded: c.site_loaded,\n  };\n  if (!v) {\n    return { json: { ...base, stage: 'scraped', type: null, excluded: false, exclude_reason: null,\n                     clean_name: null, city: null, country: null, confidence: null, note: 'No Gemini verdict yet' } };\n  }\n  const type = TYPES.includes(v.type) ? v.type : null;\n  const isTarget = v.is_target === true && type !== null && COUNTRIES.includes(v.country);\n  return {\n    json: {\n      ...base,\n      stage: isTarget ? 'qualified' : 'excluded',\n      type,\n      excluded: !isTarget,\n      exclude_reason: isTarget ? null : (v.exclude_reason || 'not_target_type'),\n      clean_name: v.clean_name || null,\n      city: v.city || null,\n      country: COUNTRIES.includes(v.country) ? v.country : null,\n      confidence: typeof v.confidence === 'number' ? v.confidence : null,\n      note: [v.project_scale ? `scale: ${v.project_scale}` : null, v.note || null].filter(Boolean).join(' | ') || null,\n    },\n  };\n});\n"
+      }
+    }
+  ],
+  "connections": {
+    "Daily Processing": {
+      "main": [
+        [
+          {
+            "node": "Get Pending Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Pending Companies": {
+      "main": [
+        [
+          {
+            "node": "Fetch Homepage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Homepage": {
+      "main": [
+        [
+          {
+            "node": "Extract Website Info",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Website Info": {
+      "main": [
+        [
+          {
+            "node": "Fetch Contact Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Contact Page": {
+      "main": [
+        [
+          {
+            "node": "Pick Best Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Best Email": {
+      "main": [
+        [
+          {
+            "node": "Build Qualification Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Qualification Prompt": {
+      "main": [
+        [
+          {
+            "node": "Gemini Qualify Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Qualify Companies": {
+      "main": [
+        [
+          {
+            "node": "Parse Qualification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Qualification": {
+      "main": [
+        [
+          {
+            "node": "Save Website Info",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dubai"
+  },
+  "active": false
+}

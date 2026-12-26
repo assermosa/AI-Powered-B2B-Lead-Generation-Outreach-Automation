@@ -1,0 +1,189 @@
+{
+  "name": "Acme · Error Alerts",
+  "nodes": [
+    {
+      "id": "9ec247a8-61b9-4e36-9556-300199c3a744",
+      "name": "When An Acme Workflow Fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "0d1ffe11-d3e6-4bd7-a94e-9b2734fc1783",
+      "name": "Alert On Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "REVIEWER_1_CHAT_ID",
+        "text": "={{ ('⚠️ ' + ($json.workflow.name || 'A workflow') + ' failed\\nNode: ' + ($json.execution.lastNodeExecuted || '?') + '\\nError: ' + (($json.execution.error && $json.execution.error.message) || '?').slice(0, 500) + '\\n' + ($json.execution.url || '')).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      }
+    },
+    {
+      "id": "f5d6c368-be8b-4d52-9749-8d50012e6db8",
+      "name": "Alert Second Reviewer",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        },
+        "chatId": "REVIEWER_2_CHAT_ID",
+        "operation": "sendMessage",
+        "resource": "message",
+        "text": "={{ ('⚠️ ' + ($json.workflow.name || 'A workflow') + ' failed\\nNode: ' + ($json.execution.lastNodeExecuted || '?') + '\\nError: ' + (($json.execution.error && $json.execution.error.message) || '?').slice(0, 500) + '\\n' + ($json.execution.url || '')).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}"
+      }
+    },
+    {
+      "id": "3c898b91-9aec-4284-968b-50b7882f1f7f",
+      "name": "Log Error In DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow.name || '', $json.execution.lastNodeExecuted || '', (($json.execution.error && $json.execution.error.message) || '').slice(0, 1000), $json.execution.url || ''] }}"
+        },
+        "query": "INSERT INTO automation_errors (workflow, node, message, execution_url)\nVALUES ($1::text, $2::text, $3::text, $4::text)\nRETURNING id;"
+      }
+    },
+    {
+      "id": "d90954ff-6ef0-439c-bf4e-eec93c3967e8",
+      "name": "Log Error In Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        480,
+        400
+      ],
+      "parameters": {
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [],
+          "schema": [
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Time (Dubai)",
+              "id": "Time (Dubai)",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Workflow",
+              "id": "Workflow",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Node",
+              "id": "Node",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Error",
+              "id": "Error",
+              "required": false,
+              "type": "string"
+            },
+            {
+              "canBeUsedToMatch": true,
+              "display": true,
+              "displayName": "Execution",
+              "id": "Execution",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "value": {
+            "Error": "={{ (($('When An Acme Workflow Fails').item.json.execution.error || {}).message || '').slice(0, 500) }}",
+            "Execution": "={{ $('When An Acme Workflow Fails').item.json.execution.url }}",
+            "Node": "={{ $('When An Acme Workflow Fails').item.json.execution.lastNodeExecuted }}",
+            "Time (Dubai)": "={{ $now.setZone('Asia/Dubai').toFormat('yyyy-MM-dd HH:mm') }}",
+            "Workflow": "={{ $('When An Acme Workflow Fails').item.json.workflow.name }}"
+          }
+        },
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "operation": "append",
+        "options": {},
+        "resource": "sheet",
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": 2046546871
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When An Acme Workflow Fails": {
+      "main": [
+        [
+          {
+            "node": "Alert On Telegram",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Alert Second Reviewer",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Error In DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error In DB": {
+      "main": [
+        [
+          {
+            "node": "Log Error In Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

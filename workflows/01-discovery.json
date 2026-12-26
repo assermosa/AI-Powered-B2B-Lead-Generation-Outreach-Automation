@@ -1,0 +1,295 @@
+{
+  "name": "WF1 · Discovery",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "769d5ab5-33f7-4c14-868a-641e21b105de",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        400,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*)::int AS pending\nFROM companies\nWHERE (stage IS NULL OR stage = 'scraped')\n  AND excluded = FALSE;",
+        "options": {}
+      },
+      "id": "974aa4d5-42bf-408c-8675-3b1650e1d9b7",
+      "name": "Count Pending",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        624,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "YOUR_WEBHOOK_ID",
+              "leftValue": "={{ $json.pending }}",
+              "rightValue": 40,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "74de5196-da6c-4c7f-93a9-0ea53d996aba",
+      "name": "Need More Companies?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        848,
+        -16
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds Brave searches for large built-environment companies.\n// Tier 1 (UAE, Saudi Arabia, Kuwait) first. When a full pass over a tier finds fewer than\n// MIN_LARGE large companies (counting ones whose size Apollo has not checked yet), it moves on:\n// tier 1 -> tier 2 (Qatar, Egypt, Oman) -> back to tier 1, and so on.\n// Each run takes the next PER_RUN searches and remembers where it stopped\n// (only on scheduled runs; manual test runs always start from the saved position).\n\nconst PER_RUN = 10;            // Brave searches per run\nconst PAGES = [0, 1];          // Brave result pages (20 results each)\nconst MIN_LARGE = 5;           // large companies a pass must find to stay on its tier\n\nconst TIERS = {\n  1: [ { country: 'UAE', searchName: 'UAE' }, { country: 'KSA', searchName: 'Saudi Arabia' }, { country: 'Kuwait', searchName: 'Kuwait' } ],\n  2: [ { country: 'Qatar', searchName: 'Qatar' }, { country: 'Egypt', searchName: 'Egypt' }, { country: 'Oman', searchName: 'Oman' } ],\n};\n\n// Phrases lean towards large firms (500+ employees); Apollo checks the real size later.\nconst TYPES = [\n  { type: 'consultancy',          priority: 1, phrases: ['leading architecture and engineering consultancy', 'international engineering consultancy firm'] },\n  { type: 'masterplanner',        priority: 2, phrases: ['master planning consultancy', 'urban design and masterplanning firm'] },\n  { type: 'developer',            priority: 3, phrases: ['major real estate developer', 'master developer'] },\n  { type: 'main_contractor',      priority: 4, phrases: ['main contractor construction company', 'design and build contractor'] },\n  { type: 'landscape_contractor', priority: 5, phrases: ['landscape contracting company', 'landscaping contractor'] },\n  { type: 'pmc',                  priority: 6, phrases: ['project management consultancy construction'] },\n];\n\nfunction searchesFor(tier) {\n  const all = [];\n  for (const t of TYPES)\n    for (const phrase of t.phrases)\n      for (const c of TIERS[tier])\n        for (const offset of PAGES)\n          all.push({ q: `${phrase} ${c.searchName} -jobs -careers -vacancy`, offset,\n                     type: t.type, priority: t.priority, country: c.country });\n  return all;\n}\n\nconst state = $getWorkflowStaticData('global');\nif (!state.tier) { state.tier = 1; state.cycle = 1; state.cursor = 0; }   // first run with tiers\n\nlet all = searchesFor(state.tier);\nlet switched = null;\nif (state.cursor >= all.length) {\n  // A full pass over this tier is done: how many large companies did it bring?\n  const stats = $('Check Last Cycle').all().map(i => i.json);\n  const row = stats.find(r => Number(r.search_tier) === state.tier && Number(r.search_cycle) === state.cycle);\n  const large = row ? Number(row.large_count || 0) + Number(row.unknown_count || 0) : 0;\n  const from = state.tier;\n  if (large < MIN_LARGE) state.tier = state.tier === 1 ? 2 : 1;\n  state.cycle += 1;\n  state.cursor = 0;\n  switched = { from_tier: from, large_found_last_pass: large, now_tier: state.tier };\n  all = searchesFor(state.tier);\n}\n\nconst batch = all.slice(state.cursor, state.cursor + PER_RUN)\n  .map(s => ({ ...s, search_tier: state.tier, search_cycle: state.cycle }));\nstate.cursor += batch.length;\n\nreturn batch.map((j, i) => ({ json: i === 0 && switched ? { ...j, tier_switch: switched } : j }));\n"
+      },
+      "id": "61d13ee7-2853-4812-beb0-561682a84707",
+      "name": "Build Search Queries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1088,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.search.brave.com/res/v1/web/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.q }}"
+            },
+            {
+              "name": "count",
+              "value": "20"
+            },
+            {
+              "name": "offset",
+              "value": "={{ $json.offset }}"
+            },
+            {
+              "name": "result_filter",
+              "value": "web"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "id": "446ed40d-b967-4866-ab82-d18b3852904f",
+      "name": "brave search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1296,
+        -112
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns Brave results into one clean candidate company per domain.\n// Drops directories, social sites, news, job boards, list articles and government domains.\n\nconst BLOCK = [\n  'linkedin.com','facebook.com','instagram.com','x.com','twitter.com','youtube.com','tiktok.com',\n  'wikipedia.org','google.com','bing.com','yellowpages.ae','yellowpages-uae.com','connect.ae',\n  'dubizzle.com','bayut.com','propertyfinder.ae','propertyfinder.sa','aqar.fm',\n  'bayt.com','indeed.com','glassdoor.com','naukrigulf.com','gulftalent.com',\n  'zawya.com','gulfnews.com','khaleejtimes.com','thenationalnews.com','arabnews.com','argaam.com',\n  'constructionweekonline.com','designmena.com','archdaily.com','dezeen.com','meconstructionnews.com',\n  'clutch.co','kompass.com','dnb.com','crunchbase.com','zoominfo.com','rocketreach.co',\n  'apollo.io','lusha.com','signalhire.com','tracxn.com','pitchbook.com','emis.com',\n  'tripadvisor.com','uaecsd.com','uaebusinessdirectory.com','construction.ae','protenders.com','themanifest.com','entrepreneur.com','reddit.com','quora.com','medium.com','scribd.com','issuu.com',\n];\nconst isBlocked = h =>\n  BLOCK.some(b => h === b || h.endsWith('.' + b)) ||\n  /(^|\\.)gov(\\.|$)/.test(h);                     // *.gov.ae, *.gov.sa, etc.\n\nconst LIST_TITLE = /^(top|best|list of|\\d+\\s)/i;  // \"Top 10 architects in Dubai\" etc.\nconst ARTICLE_PATH = /\\/(blog|news|article|articles|insights|press|directory|directory-category)\\//i;\n\nfunction cleanName(r, host) {\n  const p = r.profile && r.profile.name;\n  if (p && !/^[a-z0-9.-]+\\.[a-z]{2,}$/i.test(p)) return p.trim();\n  const t = (r.title || '').split(/\\s[|\\-–—:]\\s/)[0].trim();\n  return t || host;\n}\n\n// n8n Cloud's Code sandbox has no URL(), so parse the address ourselves\nfunction parseUrl(u) {\n  const m = /^https?:\\/\\/([^\\/?#:]+)(?::\\d+)?([^?#]*)/i.exec(u || '');\n  return m ? { hostname: m[1], pathname: m[2] || '/' } : null;\n}\n\nconst seen = new Map();\n\n$input.all().forEach((item, i) => {\n  const meta = $('Build Search Queries').itemMatching(i).json;   // the search these results came from\n  const results = (item.json.web && item.json.web.results) || [];\n  for (const r of results) {\n    const url = parseUrl(r.url);\n    if (!url) continue;\n    const host = url.hostname.toLowerCase().replace(/^www\\./, '');\n    if (isBlocked(host)) continue;\n    if (LIST_TITLE.test(r.title || '')) continue;\n    if (ARTICLE_PATH.test(url.pathname)) continue;\n    if (seen.has(host)) continue;\n    seen.set(host, {\n      name: cleanName(r, host),\n      domain: host,\n      website: `https://${host}`,\n      country: meta.country,\n      type: meta.type,                 // first guess; Gemini confirms in Step 4\n      priority: meta.priority,\n      source_query: meta.q,\n      search_tier: meta.search_tier,\n      search_cycle: meta.search_cycle,\n    });\n  }\n});\n\nreturn [...seen.values()].map(j => ({ json: j }));\n\n"
+      },
+      "id": "0772e8e7-cf12-4140-99b1-fd82bc36a198",
+      "name": "Find Companies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO companies (name, domain, website, country, type, priority, source_query, search_tier, search_cycle)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT (domain) DO NOTHING\nRETURNING id, name, domain, website, country, type, priority, search_tier, search_cycle;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.name, $json.domain, $json.website, $json.country, $json.type, $json.priority, $json.source_query, $json.search_tier, $json.search_cycle] }}"
+        }
+      },
+      "id": "36e56a26-308a-451c-8767-e64cba032336",
+      "name": "Save Company",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1744,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Only companies that were newly saved have an id; duplicates are dropped.\nreturn $input.all().filter(item => item.json.id);\n"
+      },
+      "id": "b9f635a2-9873-4267-833a-4e6d71567571",
+      "name": "Keep New Companies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1968,
+        -112
+      ]
+    },
+    {
+      "id": "352cd207-a091-43ab-8433-cc3eb01f8b2d",
+      "name": "Check Last Cycle",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        960,
+        -260
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {},
+        "query": "SELECT search_tier, search_cycle,\n       COUNT(*) FILTER (WHERE is_large IS TRUE)                    AS large_count,\n       COUNT(*) FILTER (WHERE is_large IS NULL AND excluded = FALSE) AS unknown_count\nFROM companies\nWHERE search_cycle IS NOT NULL\nGROUP BY search_tier, search_cycle;"
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Count Pending",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Count Pending": {
+      "main": [
+        [
+          {
+            "node": "Need More Companies?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Search Queries": {
+      "main": [
+        [
+          {
+            "node": "brave search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "brave search": {
+      "main": [
+        [
+          {
+            "node": "Find Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Companies": {
+      "main": [
+        [
+          {
+            "node": "Save Company",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Company": {
+      "main": [
+        [
+          {
+            "node": "Keep New Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Need More Companies?": {
+      "main": [
+        [
+          {
+            "node": "Check Last Cycle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Last Cycle": {
+      "main": [
+        [
+          {
+            "node": "Build Search Queries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

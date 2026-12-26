@@ -1,0 +1,334 @@
+{
+  "name": "WF3 · People Discovery (Apollo)",
+  "nodes": [
+    {
+      "id": "18b7107f-a38c-41eb-8740-e1ce9567aa76",
+      "name": "Daily People Search",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 11
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "f8410aef-101e-4669-82a6-83b1149bd663",
+      "name": "Get Qualified Companies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, name, clean_name, domain, country, type, generic_email\nFROM companies\nWHERE stage = 'qualified'\n  AND excluded = FALSE\nORDER BY CASE WHEN country IN ('UAE', 'KSA', 'Kuwait') THEN 0 ELSE 1 END,\n         priority, qualified_at\nLIMIT 40;",
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "5c6e03f8-8359-41e9-b02e-52e16adda59c",
+      "name": "Apollo Size Check 250+ (free)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apollo.io/api/v1/mixed_people/api_search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ q_organization_domains_list: [$json.domain], organization_num_employees_ranges: [\"250,1000000\"], per_page: 1, page: 1 }) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1200
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "60f80f92-75e7-4d68-b550-208b1a375c2c",
+      "name": "Read Size",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Size is no longer decided here: WF1b gives the Apollo size band (under 50 already removed)\n// and Gemini in WF2 decides from the projects. Every qualified company goes on to the people search.\nreturn $input.all().map((item, i) => {\n  const c = $('Get Qualified Companies').itemMatching(i).json;\n  return { json: { ...c, size_status: 'large' } };\n});\n"
+      }
+    },
+    {
+      "id": "ccf7c057-29a5-49ed-a72b-09eb5a2a776d",
+      "name": "Large Company?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "large",
+              "leftValue": "={{ $json.size_status }}",
+              "rightValue": "large",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cbad4d90-0b0d-4231-a283-19e093d92cd6",
+      "name": "Build Tier Searches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Up to 4 free Apollo searches per large company, one per title tier (agreed priority order).\nconst TIERS = [\n  ['Procurement Manager', 'Tender Manager', 'Bid Manager', 'Bids Manager', 'Proposals Manager', 'Contracts Manager', 'Commercial Manager'],\n  ['Head of Landscape', 'Landscape Director', 'Design Director', 'Head of Design', 'Urban Design Director', 'Masterplanning Director'],\n  ['Project Director', 'Senior Project Manager', 'Associate Director'],\n  ['Business Development Manager', 'Managing Director', 'General Manager', 'CEO'],\n];\nconst PLACE = { UAE: 'United Arab Emirates', KSA: 'Saudi Arabia', Kuwait: 'Kuwait', Qatar: 'Qatar', Egypt: 'Egypt', Oman: 'Oman' };\n\nconst out = [];\nfor (const item of $input.all()) {\n  const c = item.json;\n  TIERS.forEach((titles, t) => {\n    out.push({ json: {\n      company_id: c.id, domain: c.domain, country: c.country, generic_email: c.generic_email,\n      tier: t + 1, titles,\n      body: {\n        q_organization_domains_list: [c.domain],\n        person_titles: titles,\n        person_locations: PLACE[c.country] ? [PLACE[c.country]] : [],\n        per_page: 10, page: 1,\n      },\n    }});\n  });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "35f4c1ca-9f6f-4236-abb0-d77415a1cf63",
+      "name": "Apollo Title Search (free)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apollo.io/api/v1/mixed_people/api_search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1200
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "1d9d2e69-ff37-4795-8788-e8b96ee9c172",
+      "name": "Pick One Person",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// One person per company: the first tier with anyone in it; inside a tier, people Apollo has an\n// email for come first (no wasted credits), then the order of the titles in that tier.\nconst byCompany = new Map();\n$input.all().forEach((item, i) => {\n  const s = $('Build Tier Searches').itemMatching(i).json;\n  if (!byCompany.has(s.company_id)) byCompany.set(s.company_id, { company_id: s.company_id, generic_email: s.generic_email, tiers: {} });\n  const people = item.json.error ? [] : (item.json.people || []);\n  byCompany.get(s.company_id).tiers[s.tier] = { titles: s.titles, people, error: !!item.json.error };\n});\n\nconst titleRank = (title, titles) => {\n  const t = (title || '').toLowerCase();\n  const i = titles.findIndex(x => t.includes(x.toLowerCase()));\n  return i === -1 ? titles.length : i;\n};\n\nreturn [...byCompany.values()].map(c => {\n  let pick = null, tier = null;\n  for (const t of [1, 2, 3, 4]) {\n    const row = c.tiers[t];\n    if (!row || !row.people.length) continue;\n    const ranked = [...row.people].sort((a, b) =>\n      (b.has_email === true) - (a.has_email === true) || titleRank(a.title, row.titles) - titleRank(b.title, row.titles));\n    pick = ranked[0]; tier = t; break;\n  }\n  const anyError = Object.values(c.tiers).some(r => r.error);\n  return { json: {\n    company_id: c.company_id,\n    generic_email: c.generic_email || null,\n    apollo_id: pick ? pick.id : null,\n    name: pick ? pick.first_name : null,\n    title: pick ? pick.title : null,\n    tier,\n    has_email: pick ? pick.has_email === true : null,\n    search_error: !pick && anyError,\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "56c63e79-8985-4a23-9ace-81fc16b8c8c3",
+      "name": "Save Person And Inbox",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        -100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH person AS (\n  INSERT INTO contacts (company_id, role_slot, name, title, apollo_id, title_tier, has_email, status)\n  SELECT $1::int, 'primary', $2::text, $3::text, $4::text, $5::int, $6::boolean, 'apollo_found'\n  WHERE $4::text IS NOT NULL\n  ON CONFLICT (company_id, role_slot) DO NOTHING\n  RETURNING id\n), inbox AS (\n  INSERT INTO contacts (company_id, role_slot, title, email, email_source, is_generic, status)\n  SELECT $1::int, 'company_inbox', 'Company inbox', $7::text, 'website_generic', TRUE, 'email_found'\n  WHERE $7::text IS NOT NULL AND $8::boolean = FALSE\n  ON CONFLICT (company_id, role_slot) DO NOTHING\n  RETURNING id\n)\nUPDATE companies\nSET is_large = TRUE,\n    people_searched_at = CASE WHEN $8::boolean THEN NULL ELSE NOW() END,\n    stage = CASE WHEN $8::boolean THEN 'qualified'\n                 WHEN $4::text IS NOT NULL THEN 'people_found'\n                 WHEN $7::text IS NOT NULL THEN 'inbox_only'\n                 ELSE 'no_contacts' END\nWHERE id = $1::int\nRETURNING id, stage, (SELECT COUNT(*) FROM person) AS person_saved, (SELECT COUNT(*) FROM inbox) AS inbox_saved;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.company_id, $json.name, $json.title, $json.apollo_id, $json.tier, $json.has_email, $json.generic_email, $json.search_error] }}"
+        }
+      }
+    },
+    {
+      "id": "f1a606f7-a87c-48f2-9bdf-8f774561ad9a",
+      "name": "Exclude Small Companies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE companies\nSET is_large = FALSE, excluded = TRUE, exclude_reason = 'small_company', stage = 'excluded'\nWHERE id = $1::int AND $2::text = 'small'\nRETURNING id, stage;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.id, $json.size_status] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily People Search": {
+      "main": [
+        [
+          {
+            "node": "Get Qualified Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Qualified Companies": {
+      "main": [
+        [
+          {
+            "node": "Apollo Size Check 250+ (free)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Size": {
+      "main": [
+        [
+          {
+            "node": "Large Company?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Large Company?": {
+      "main": [
+        [
+          {
+            "node": "Build Tier Searches",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Exclude Small Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Tier Searches": {
+      "main": [
+        [
+          {
+            "node": "Apollo Title Search (free)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo Title Search (free)": {
+      "main": [
+        [
+          {
+            "node": "Pick One Person",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick One Person": {
+      "main": [
+        [
+          {
+            "node": "Save Person And Inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo Size Check 250+ (free)": {
+      "main": [
+        [
+          {
+            "node": "Read Size",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

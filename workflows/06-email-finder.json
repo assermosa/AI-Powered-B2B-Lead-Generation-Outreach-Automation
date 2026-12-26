@@ -1,0 +1,165 @@
+{
+  "name": "WF4 · Email Finder (Apollo budget)",
+  "nodes": [
+    {
+      "id": "60a3a26b-12c9-49d9-b910-77a48e761c2e",
+      "name": "Daily Email Finder",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 12
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c8639c67-0b3d-49bf-a779-2d275ccc883e",
+      "name": "Get Contacts To Enrich",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Daily Apollo budget: what is left of this billing month, spread evenly over the days left.\n-- Billing month restarts on the 23rd (Asia/Dubai). MONTHLY_CREDITS = 2500 (about 83.3 a day).\nWITH params AS (\n  SELECT 2500::numeric AS monthly_credits,\n         (now() AT TIME ZONE 'Asia/Dubai') AS now_local\n), cycle AS (\n  SELECT p.*,\n         CASE WHEN EXTRACT(DAY FROM p.now_local) >= 23\n              THEN date_trunc('month', p.now_local) + INTERVAL '22 days'\n              ELSE date_trunc('month', p.now_local) - INTERVAL '1 month' + INTERVAL '22 days'\n         END AS cycle_start\n  FROM params p\n), used AS (\n  SELECT c.*,\n         c.cycle_start + INTERVAL '1 month' AS next_reset,\n         (SELECT COALESCE(SUM(credits), 0) FROM apollo_credit_log\n           WHERE used_at >= (c.cycle_start AT TIME ZONE 'Asia/Dubai')) AS used_cycle,\n         (SELECT COALESCE(SUM(credits), 0) FROM apollo_credit_log\n           WHERE (used_at AT TIME ZONE 'Asia/Dubai')::date = c.now_local::date) AS used_today\n  FROM cycle c\n), budget AS (\n  SELECT GREATEST(0,\n           FLOOR((monthly_credits - (used_cycle - used_today))\n                 / GREATEST(1, CEIL(EXTRACT(EPOCH FROM (next_reset - date_trunc('day', now_local))) / 86400.0)))\n           - used_today)::int AS today_budget,\n         used_cycle, used_today, next_reset\n  FROM used\n)\n-- Apollo people (by Apollo id) first, then people found on LinkedIn (matched by LinkedIn URL).\nSELECT ct.id AS contact_id, ct.apollo_id, ct.linkedin, ct.status, ct.name, ct.title, co.domain,\n       b.today_budget, b.used_cycle, b.used_today, b.next_reset\nFROM contacts ct\nJOIN companies co ON co.id = ct.company_id\nCROSS JOIN budget b\nWHERE ct.email IS NULL\n  AND ( (ct.status = 'apollo_found' AND ct.apollo_id IS NOT NULL)\n     OR (ct.status = 'linkedin_found' AND ct.linkedin IS NOT NULL) )\nORDER BY (ct.status = 'linkedin_found'), ct.has_email DESC NULLS LAST, co.priority, ct.title_tier, ct.id\nLIMIT (SELECT today_budget FROM budget);\n",
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "f745d0c0-2eee-4c27-97d5-58940de772d3",
+      "name": "Apollo People Match (credits)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "jsonBody": "={{ JSON.stringify(Object.assign({ reveal_personal_emails: false, reveal_phone_number: false }, $json.apollo_id ? { id: $json.apollo_id } : { linkedin_url: $json.linkedin, name: $json.name, domain: $json.domain })) }}",
+        "method": "POST",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchInterval": 1200,
+              "batchSize": 1
+            }
+          }
+        },
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "url": "https://api.apollo.io/api/v1/people/match"
+      },
+      "onError": "continueRegularOutput",
+      "notes": "PINNED TEST DATA: manual test runs use this fake answer and spend no Apollo credits. Scheduled (published) runs ignore the pin and call Apollo for real.",
+      "notesInFlow": true
+    },
+    {
+      "id": "f6a946ee-8e6c-4182-8a88-6d9378584b03",
+      "name": "Read Apollo Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Reads Apollo's people/match answer. Only verified emails can be sent automatically;\n// other emails go to the sheet for review. Counts the credits used for the daily budget.\nconst CREDITS_PER_MATCH = 1;   // change if Apollo's billing page shows a different cost per email\nreturn $input.all().map((item, i) => {\n  const c = $('Get Contacts To Enrich').itemMatching(i).json;\n  const r = item.json;\n  const base = { contact_id: c.contact_id, name: null };\n  if (r.error) {\n    // Apollo not reachable: leave the contact for tomorrow, no credit counted\n    return { json: { ...base, email: null, email_source: null, email_status: 'apollo_error', status: c.status || 'apollo_found', credits: 0 } };\n  }\n  const p = r.person || null;\n  if (p && /@example-test\\.ae$/i.test(p.email || '')) {\n    // pinned test answer from a manual test run: never save it, no credit counted\n    return { json: { ...base, email: null, email_source: null, email_status: 'test_run', status: c.status || 'apollo_found', credits: 0 } };\n  }\n  const email = p && p.email && !/email_not_unlocked|domain\\.com$/i.test(p.email) ? p.email.toLowerCase() : null;\n  const st = p ? (p.email_status || null) : null;\n  return { json: { ...base,\n    name: p && p.name ? p.name : null,\n    email,\n    email_source: email ? 'apollo' : null,\n    email_status: st || (email ? 'unknown' : 'not_found'),\n    status: email ? (st === 'verified' ? 'email_found' : 'needs_review') : 'no_email',\n    credits: p ? CREDITS_PER_MATCH : 0,   // Apollo does not charge when it finds no match\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "bafd40ad-8fb2-40e9-939d-afadcc15c363",
+      "name": "Save Email And Credits",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH log AS (\n  INSERT INTO apollo_credit_log (contact_id, endpoint, credits)\n  VALUES ($1::int, 'people/match', $6::int)\n  RETURNING id\n)\nUPDATE contacts\nSET name         = COALESCE($7::text, name),\n    email        = COALESCE($2::text, email),\n    email_source = COALESCE($3::text, email_source),\n    email_status = $4::text,\n    status       = $5::text\nWHERE id = $1::int\nRETURNING id, name, email, email_status, status, (SELECT COUNT(*) FROM log) AS logged;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.contact_id, $json.email, $json.email_source, $json.email_status, $json.status, $json.credits, $json.name] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Email Finder": {
+      "main": [
+        [
+          {
+            "node": "Get Contacts To Enrich",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Contacts To Enrich": {
+      "main": [
+        [
+          {
+            "node": "Apollo People Match (credits)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo People Match (credits)": {
+      "main": [
+        [
+          {
+            "node": "Read Apollo Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Apollo Result": {
+      "main": [
+        [
+          {
+            "node": "Save Email And Credits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

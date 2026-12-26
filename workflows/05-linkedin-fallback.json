@@ -1,0 +1,320 @@
+{
+  "name": "WF3b · LinkedIn Fallback (Brave)",
+  "nodes": [
+    {
+      "id": "65854e08-4b4b-4306-a007-9a91f506a64f",
+      "name": "Daily 11:30",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 11 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "838ab2cf-1d35-400d-bc45-d410f7417925",
+      "name": "Get Companies Without Person",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- LinkedIn fallback (once per company), for large/medium companies where:\n--  a) Apollo found nobody, or\n--  b) the person Apollo found has no usable email and the company has no inbox email\n--     (then we look for a second person, saved in the decision_maker slot).\nSELECT co.id AS company_id, COALESCE(co.clean_name, co.name) AS company, co.domain, co.type, co.country,\n       (SELECT string_agg(c.name, ', ') FROM contacts c\n         WHERE c.company_id = co.id AND c.role_slot IN ('primary', 'decision_maker') AND c.name IS NOT NULL) AS tried_names,\n       CASE WHEN EXISTS (SELECT 1 FROM contacts c WHERE c.company_id = co.id AND c.role_slot = 'primary')\n            THEN 'decision_maker' ELSE 'primary' END AS slot\nFROM companies co\nWHERE co.excluded = FALSE\n  AND co.is_large = TRUE\n  AND co.linkedin_searched_at IS NULL\n  AND co.emailed_at IS NULL\n  AND (\n        (co.stage IN ('inbox_only', 'no_contacts')\n         AND NOT EXISTS (SELECT 1 FROM contacts c WHERE c.company_id = co.id AND c.role_slot = 'primary'))\n     OR (co.stage = 'people_found'\n         AND NOT EXISTS (SELECT 1 FROM contacts c WHERE c.company_id = co.id\n                         AND c.status IN ('email_found', 'apollo_found', 'linkedin_found', 'emailed'))\n         AND NOT EXISTS (SELECT 1 FROM contacts c WHERE c.company_id = co.id AND c.role_slot = 'decision_maker'))\n  )\nORDER BY CASE WHEN co.country IN ('UAE', 'KSA', 'Kuwait') THEN 0 ELSE 1 END, co.priority, co.id\nLIMIT 15;\n",
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "2eae33d7-fcf9-479c-a5be-cbe51dcad842",
+      "name": "Build LinkedIn Searches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// One Brave search per company for LinkedIn profiles with the target titles.\nconst KEYWORDS = ['procurement', 'tender', 'bids', 'proposals', 'contracts', 'commercial',\n  'landscape', '\"design director\"', '\"head of design\"', '\"business development\"', '\"managing director\"', '\"general manager\"'];\nreturn $input.all().map(it => {\n  const c = it.json;\n  const name = String(c.company || '').replace(/\"/g, '').replace(/\\s+(LLC|L\\.L\\.C\\.?|FZE|FZCO|FZ-LLC|Co\\.?|Ltd\\.?|W\\.L\\.L\\.?)$/i, '').trim();\n  return { json: { ...c, search_name: name, q: `site:linkedin.com/in \"${name}\" (${KEYWORDS.join(' OR ')})` } };\n});\n"
+      }
+    },
+    {
+      "id": "655e2530-8ea6-4dfe-8f40-6ba74c72a679",
+      "name": "Brave LinkedIn Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "url": "https://api.search.brave.com/res/v1/web/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.q }}"
+            },
+            {
+              "name": "count",
+              "value": "20"
+            },
+            {
+              "name": "result_filter",
+              "value": "web"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b5da26e2-502d-4597-b7ad-4da3d067fd67",
+      "name": "Collect Candidates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Collects LinkedIn profile results per company and builds one Gemini prompt for all of them.\nconst slug = u => ((u || '').match(/linkedin\\.com\\/in\\/([^\\/?#]+)/i) || [])[1];\nconst companies = [];\n$input.all().forEach((it, i) => {\n  const c = $('Build LinkedIn Searches').itemMatching(i).json;\n  const results = (it.json.web && it.json.web.results) || [];\n  const seen = new Set();\n  const cands = [];\n  for (const r of results) {\n    const s = slug(r.url);\n    if (!s || seen.has(s.toLowerCase())) continue;\n    seen.add(s.toLowerCase());\n    cands.push({ url: r.url, title: (r.title || '').replace(/<[^>]+>/g, ''), snippet: (r.description || '').replace(/<[^>]+>/g, '').slice(0, 300) });\n  }\n  companies.push({ company_id: c.company_id, company: c.company, domain: c.domain, country: c.country, type: c.type, slot: c.slot || 'primary', tried_names: c.tried_names || '', candidates: cands.slice(0, 15) });\n});\nconst withCands = companies.filter(c => c.candidates.length);\nconst prompt = withCands.map(c =>\n  `## company_id ${c.company_id}: ${c.company} (${c.domain}, ${c.country}, ${c.type})\\n` +\n  (c.tried_names ? `Already tried, do NOT pick: ${c.tried_names}\\n` : '') +\n  c.candidates.map((x, k) => `${k + 1}. ${x.title} | ${x.url}\\n   ${x.snippet}`).join('\\n')\n).join('\\n\\n');\nreturn [{ json: { companies, has_candidates: withCands.length > 0, prompt } }];\n"
+      }
+    },
+    {
+      "id": "008eae09-204b-48b2-8624-ed9413f862d1",
+      "name": "Any Candidates?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c",
+              "leftValue": "={{ $json.has_candidates }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8479e3de-e811-47f2-950c-6249a8a7c7cd",
+      "name": "Gemini Pick Person",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "models/gemini-3-flash-preview"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "={{ $json.prompt }}",
+              "role": "user"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "simplify": true,
+        "builtInTools": {},
+        "options": {
+          "systemMessage": "You pick ONE contact person per company from LinkedIn search results, for Acme Studio (a Dubai landscape architecture studio) that wants to be registered as a landscape consultant.\n\nRules:\n- The person must CURRENTLY work at that exact company (check the title and snippet; reject former employees, other companies with similar names, interns, students, recruiters).\n- Prefer titles in this order (tier 1 is best):\n  tier 1: Procurement Manager, Tender Manager, Bid Manager, Proposals Manager, Contracts Manager, Commercial Manager\n  tier 2: Head of Landscape, Landscape Director, Design Director, Head of Design, Urban Design Director, Masterplanning Director\n  tier 3: Project Director, Senior Project Manager, Associate Director (Architecture)\n  tier 4: Business Development Manager, Managing Director, General Manager, CEO\n- If several people fit the same tier, prefer one based in the company's country, then the more senior one.\n- If nobody fits, leave that company out.\n\nReturn ONLY a JSON array: [{\"company_id\": number, \"url\": \"the LinkedIn URL exactly as given\", \"name\": \"full name\", \"title\": \"job title\", \"tier\": 1-4, \"confidence\": 0-1}]\n- If a company lists people already tried, never pick them again; pick a different person.\n",
+          "temperature": 0.1,
+          "maxOutputTokens": 16384,
+          "thinkingBudget": 1024
+        }
+      }
+    },
+    {
+      "id": "7d1a9ea3-99f5-4c15-86e8-97f0ee9e2ba4",
+      "name": "Parse Picks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Matches Gemini's picks back to the real search results; one output item per company.\nconst MIN_CONFIDENCE = 0.6;\nconst data = $('Collect Candidates').first().json;\nconst g = $input.first().json || {};\nconst raw = (g.content && g.content.parts ? g.content.parts.map(p => p.text || '').join('') : '') || g.text || '';\nlet picks = [];\ntry {\n  const parsed = JSON.parse(raw.replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '').trim());\n  picks = Array.isArray(parsed) ? parsed : [];\n} catch (e) {\n  picks = (raw.match(/\\{[^{}]*\\}/g) || []).map(t => { try { return JSON.parse(t); } catch (_) { return null; } }).filter(Boolean);\n}\nconst slug = u => (((u || '').match(/linkedin\\.com\\/in\\/([^\\/?#]+)/i) || [])[1] || '').toLowerCase();\nconst byId = {};\nfor (const p of picks) if (p && p.company_id != null) byId[String(p.company_id)] = p;\n\nreturn data.companies.map(c => {\n  const p = byId[String(c.company_id)];\n  const real = p ? c.candidates.find(x => slug(x.url) && slug(x.url) === slug(p.url)) : null;\n  const tried = String(c.tried_names || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);\n  const sameAsTried = p && p.name && tried.some(t => String(p.name).toLowerCase().includes(t) || t.includes(String(p.name).toLowerCase()));\n  const ok = !!(real && (p.confidence || 0) >= MIN_CONFIDENCE && p.name && !sameAsTried);\n  return { json: {\n    company_id: c.company_id, company: c.company, slot: c.slot || 'primary',\n    found: ok,\n    name: ok ? String(p.name).slice(0, 120) : null,\n    title: ok ? String(p.title || '').slice(0, 200) : null,\n    linkedin: ok ? real.url.split('?')[0] : null,\n    tier: ok ? (parseInt(p.tier, 10) || 4) : null,\n    candidates: c.candidates.length,\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "896e8b92-b0dc-480e-9f0a-0282eab3ef56",
+      "name": "Save LinkedIn Person",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Saves the LinkedIn person in the primary slot, or decision_maker when a first person had no email\n-- (status linkedin_found: WF4 gets the email from Apollo by LinkedIn URL).\nWITH person AS (\n  INSERT INTO contacts (company_id, role_slot, name, title, linkedin, title_tier, status, email_source)\n  SELECT $1::int, $7::text, $2::text, $3::text, $4::text, $5::int, 'linkedin_found', 'linkedin_brave'\n  WHERE $6::boolean\n  ON CONFLICT (company_id, role_slot) DO NOTHING\n  RETURNING id\n)\nUPDATE companies\nSET linkedin_searched_at = NOW(),\n    stage = CASE WHEN (SELECT COUNT(*) FROM person) > 0 THEN 'people_found' ELSE stage END\nWHERE id = $1::int\nRETURNING id, stage, (SELECT COUNT(*) FROM person) AS person_saved;\n",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.company_id, $json.name, $json.title, $json.linkedin, $json.tier, $json.found, $json.slot] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily 11:30": {
+      "main": [
+        [
+          {
+            "node": "Get Companies Without Person",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Companies Without Person": {
+      "main": [
+        [
+          {
+            "node": "Build LinkedIn Searches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build LinkedIn Searches": {
+      "main": [
+        [
+          {
+            "node": "Brave LinkedIn Search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Brave LinkedIn Search": {
+      "main": [
+        [
+          {
+            "node": "Collect Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect Candidates": {
+      "main": [
+        [
+          {
+            "node": "Any Candidates?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Candidates?": {
+      "main": [
+        [
+          {
+            "node": "Gemini Pick Person",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse Picks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Pick Person": {
+      "main": [
+        [
+          {
+            "node": "Parse Picks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Picks": {
+      "main": [
+        [
+          {
+            "node": "Save LinkedIn Person",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}

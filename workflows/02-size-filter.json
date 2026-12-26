@@ -1,0 +1,293 @@
+{
+  "name": "WF1b · Size Filter (Apollo, free)",
+  "nodes": [
+    {
+      "id": "ea267f0e-d232-4389-9ff2-cf511b94f04b",
+      "name": "Run Bulk Check",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "c07fe726-060e-45a7-88a3-453ebafa26d2",
+      "name": "Get Unchecked Companies",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Every company still waiting in the pipeline whose size was never checked.\nSELECT id, domain, COALESCE(clean_name, name) AS name, stage\nFROM companies\nWHERE excluded = FALSE\n  AND is_large IS NULL\n  AND (stage IS NULL OR stage IN ('scraped', 'qualified'))\n  AND domain IS NOT NULL\nORDER BY id;",
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "c8b642c0-c84f-4579-8cd5-cacdef70fe20",
+      "name": "Apollo 250+ (free)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apollo.io/api/v1/mixed_people/api_search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ q_organization_domains_list: [$json.domain], organization_num_employees_ranges: [\"250,1000000\"], per_page: 1, page: 1 }) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1200
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "49516428-6a81-482c-9e3e-307c79e66942",
+      "name": "Read Size",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Size band from three free Apollo People Search calls (each filtered by company size):\n// large = 250+, medium = 50-249, small = 1-49, unknown = Apollo has no size for this company.\n// Small (under 50) leaves the pipeline. Large, medium and unknown go to Gemini, which decides\n// from the website whether the company works on large projects.\nconst n = r => (r && !r.error ? Number(r.total_entries || 0) : 0);\nreturn $input.all().map((item, i) => {\n  const c = $('Get Unchecked Companies').itemMatching(i).json;\n  const big = $('Apollo 250+ (free)').itemMatching(i).json;\n  const mid = $('Apollo 50-249 (free)').itemMatching(i).json;\n  const small = item.json;\n  const errors = [big, mid, small].filter(r => r && r.error).length;\n  let band = 'unknown';\n  if (n(big) > 0) band = 'large';\n  else if (n(mid) > 0) band = 'medium';\n  else if (n(small) > 0) band = 'small';\n  const size_status = errors === 3 ? 'error' : band;   // all three failed: try again tomorrow\n  return { json: { ...c, size_status, size_band: band } };\n});\n"
+      }
+    },
+    {
+      "id": "e8aeebd1-7879-484f-8ed2-826b204f48e9",
+      "name": "Save Size",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- small (1-49) leaves the pipeline; large, medium and unknown stay for Gemini to judge the projects.\nUPDATE companies\nSET size_band = $2::text,\n    is_large = ($2::text <> 'small'),\n    excluded = CASE WHEN $2::text = 'small' THEN TRUE ELSE excluded END,\n    exclude_reason = CASE WHEN $2::text = 'small' THEN 'small_company' ELSE exclude_reason END,\n    stage = CASE WHEN $2::text = 'small' THEN 'excluded' ELSE stage END\nWHERE id = $1::int AND $2::text IN ('large', 'medium', 'small', 'unknown')\nRETURNING id, size_band, stage;",
+        "options": {
+          "queryBatching": "independently",
+          "queryReplacement": "={{ [$json.id, $json.size_status] }}"
+        }
+      }
+    },
+    {
+      "id": "4abc2692-ec3b-4b1b-98df-01a56218006e",
+      "name": "Daily 9:15",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "expression": "15 9 * * *",
+              "field": "cronExpression"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "fc26ca7c-9688-4bf8-9a5a-595308dcf52c",
+      "name": "Apollo 50-249 (free)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "contentType": "json",
+        "genericAuthType": "httpHeaderAuth",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "jsonBody": "={{ JSON.stringify({ q_organization_domains_list: [$('Get Unchecked Companies').item.json.domain], organization_num_employees_ranges: ['50,249'], per_page: 1, page: 1 }) }}",
+        "method": "POST",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchInterval": 1200,
+              "batchSize": 1
+            }
+          }
+        },
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "url": "https://api.apollo.io/api/v1/mixed_people/api_search"
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "339ba5db-8408-4cef-82d2-99b289f3be8a",
+      "name": "Apollo 1-49 (free)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "contentType": "json",
+        "genericAuthType": "httpHeaderAuth",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            },
+            {
+              "name": "Cache-Control",
+              "value": "no-cache"
+            }
+          ]
+        },
+        "jsonBody": "={{ JSON.stringify({ q_organization_domains_list: [$('Get Unchecked Companies').item.json.domain], organization_num_employees_ranges: ['1,49'], per_page: 1, page: 1 }) }}",
+        "method": "POST",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchInterval": 1200,
+              "batchSize": 1
+            }
+          }
+        },
+        "sendBody": true,
+        "sendHeaders": true,
+        "specifyBody": "json",
+        "url": "https://api.apollo.io/api/v1/mixed_people/api_search"
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Run Bulk Check": {
+      "main": [
+        [
+          {
+            "node": "Get Unchecked Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Unchecked Companies": {
+      "main": [
+        [
+          {
+            "node": "Apollo 250+ (free)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Size": {
+      "main": [
+        [
+          {
+            "node": "Save Size",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily 9:15": {
+      "main": [
+        [
+          {
+            "node": "Get Unchecked Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo 250+ (free)": {
+      "main": [
+        [
+          {
+            "node": "Apollo 50-249 (free)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo 50-249 (free)": {
+      "main": [
+        [
+          {
+            "node": "Apollo 1-49 (free)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apollo 1-49 (free)": {
+      "main": [
+        [
+          {
+            "node": "Read Size",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dubai"
+  },
+  "active": false
+}

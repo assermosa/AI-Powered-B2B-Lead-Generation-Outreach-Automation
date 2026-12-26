@@ -1,0 +1,138 @@
+{
+  "name": "WF6 · Sheet Sync",
+  "nodes": [
+    {
+      "id": "4336927f-fe40-4764-9706-da22c363f285",
+      "name": "Every Day 18:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 18 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "510fd498-4e7f-446f-aba8-c9b1630c5b99",
+      "name": "Clear Leads Tab",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "clear",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": 33333772
+        },
+        "clear": "wholeSheet"
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "d5e4f17b-5ae8-4e6c-9874-b0fa03906e69",
+      "name": "Get All Leads",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- One row per contact, in the brief's columns plus a few helpers.\nSELECT COALESCE(co.clean_name, co.name)            AS \"Company\",\n       co.type                                     AS \"Type\",\n       CASE WHEN c.role_slot = 'company_inbox' THEN 'Company inbox' ELSE c.name END AS \"Name\",\n       c.title                                     AS \"Title\",\n       c.email                                     AS \"Email\",\n       c.linkedin                                  AS \"LinkedIn\",\n       CASE\n         WHEN co.reply_category IS NOT NULL       THEN 'replied: ' || co.reply_category\n         WHEN c.status = 'emailed' AND COALESCE(c.followups_sent, 0) > 0\n                                                  THEN 'emailed + ' || c.followups_sent || ' follow-up(s)'\n         WHEN c.status = 'emailed'                THEN 'emailed'\n         WHEN c.status = 'needs_review'           THEN 'needs review (email not verified)'\n         WHEN c.status = 'email_found'            THEN 'ready to email'\n         WHEN c.status IN ('apollo_found', 'linkedin_found') THEN 'waiting for email'\n         WHEN c.status = 'no_email'               THEN 'no email found'\n         WHEN c.status = 'replied'                THEN 'replied'\n         WHEN c.status = 'bounced'                THEN 'bounced'\n         ELSE c.status\n       END                                         AS \"Status\",\n       to_char(c.meeting_date AT TIME ZONE 'Asia/Dubai', 'YYYY-MM-DD HH24:MI') AS \"Meeting date\",\n       co.country                                  AS \"Country\",\n       co.website                                  AS \"Website\",\n       to_char(c.last_emailed_at AT TIME ZONE 'Asia/Dubai', 'YYYY-MM-DD') AS \"Last emailed\"\nFROM contacts c\nJOIN companies co ON co.id = c.company_id\nWHERE c.status <> 'superseded' AND co.excluded = FALSE\nORDER BY co.priority, co.id, c.role_slot DESC;",
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "a3a20d14-e9fd-425c-8344-15bc317a79b4",
+      "name": "Write Leads",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": 33333772
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every Day 18:00": {
+      "main": [
+        [
+          {
+            "node": "Clear Leads Tab",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear Leads Tab": {
+      "main": [
+        [
+          {
+            "node": "Get All Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get All Leads": {
+      "main": [
+        [
+          {
+            "node": "Write Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Asia/Dubai",
+    "executionOrder": "v1"
+  },
+  "active": false
+}
